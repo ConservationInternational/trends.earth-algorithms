@@ -366,6 +366,13 @@ def _metadata_criterion(item: Mapping[str, Any]) -> Dict[str, Any]:
             "maximum",
             "categories",
             "resampling",
+            "input_job_id",
+            "profile_id",
+            "profile_name",
+            "profile_revision",
+            "source_checksum",
+            "source_band_name",
+            "legend_snapshot",
         )
     }
 
