@@ -313,6 +313,82 @@ def test_top_area_is_deterministic_and_threshold_includes_zero_score(tmp_path):
     ds = None
 
 
+def test_excluded_categories_score_zero_and_are_never_selected(tmp_path):
+    arr_path, _, criteria = _inputs(tmp_path)
+    land_cover_path = tmp_path / "land_cover.tif"
+    _write_raster(
+        land_cover_path,
+        np.array([[-32768, 20, 10], [20, 30, 10]], dtype=np.int16),
+        dtype=gdal.GDT_Int16,
+    )
+    criteria += [
+        _criterion(
+            land_cover_path,
+            "avoid",
+            name="exclude cropland everywhere",
+            categories={},
+            excluded_categories=[20],
+            exclude_scope="all",
+        ),
+        _criterion(
+            land_cover_path,
+            "reduce",
+            name="exclude water from reduce",
+            categories={"10": 1.0},
+            excluded_categories=[30],
+        ),
+    ]
+    normalized = ldn_priority.validate_criteria(criteria)
+    assert normalized[3]["weight"] == 0.0
+    assert normalized[1]["weight"] == pytest.approx(0.5)
+
+    score_path = tmp_path / "excluded.tif"
+    summary, _ = ldn_priority.compute_prioritization(
+        str(arr_path), criteria, str(score_path)
+    )
+    ds = gdal.Open(str(score_path))
+    scores = np.stack([ds.GetRasterBand(code).ReadAsArray() for code in (1, 2, 3)])
+    ds = None
+    coverage_ds = gdal.Open(summary["coverage_path"])
+    coverage = np.stack(
+        [coverage_ds.GetRasterBand(code).ReadAsArray() for code in (1, 2, 3)]
+    )
+    coverage_ds = None
+    # Missing exclusion values do not leave a location unscored.
+    assert coverage[0, 0, 0] == 1
+    assert (scores[0, 0, 1], coverage[0, 0, 1]) == (0.0, 2)
+    assert (scores[1, 1, 0], coverage[1, 1, 0]) == (0.0, 2)
+    assert scores[1, 0, 2] == pytest.approx(0.75)
+    # Class-scoped exclusions do not apply to other ARR classes.
+    assert (scores[2, 1, 1], coverage[2, 1, 1]) == (pytest.approx(0.2), 1)
+    assert summary["classes"]["reduce"]["excluded_area_km2"] > 0
+
+    selection, mask_path = ldn_priority.select_priority_areas(
+        str(score_path),
+        str(tmp_path / "selected_excluded.tif"),
+        {
+            "avoid": {"mode": "area", "area_km2": 1e9},
+            "reduce": {"mode": "threshold", "threshold": 0.0},
+        },
+        coverage_path=summary["coverage_path"],
+    )
+    assert selection["selections"]["avoid"]["selected_pixels"] == 1
+    assert selection["selections"]["reduce"]["selected_pixels"] == 1
+    ds = gdal.Open(mask_path)
+    mask = ds.GetRasterBand(1).ReadAsArray()
+    ds = None
+    assert mask[0, 1] == 0
+    assert mask[1, 0] == 0
+
+    criteria[-1]["excluded_categories"] = [10]
+    with pytest.raises(ValueError, match="both score and exclude"):
+        ldn_priority.validate_criteria(criteria)
+    criteria[-1]["excluded_categories"] = [30]
+    criteria[-1]["exclude_scope"] = "everywhere"
+    with pytest.raises(ValueError, match="exclude_scope"):
+        ldn_priority.validate_criteria(criteria)
+
+
 def test_equal_score_top_area_tie_uses_row_major_pixel_order(tmp_path):
     score_path = tmp_path / "tie_scores.tif"
     ds = gdal.GetDriverByName("GTiff").Create(

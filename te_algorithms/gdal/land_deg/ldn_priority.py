@@ -47,6 +47,12 @@ def validate_criteria(criteria: Sequence[Mapping[str, Any]]) -> List[Dict[str, A
     Criteria are weighted independently within each ARR class. Missing fields,
     invalid categories, and weights that do not sum to one are rejected before
     any raster is written.
+
+    Categorical criteria may list ``excluded_categories``: locations with those
+    codes receive a priority of zero and are never selected as candidates.
+    ``exclude_scope`` is ``"class"`` (only the criterion's ARR class) or
+    ``"all"`` (every ARR class). A criterion with exclusions but no scored
+    categories only excludes; it does not contribute to the weighted score.
     """
     if isinstance(criteria, (str, bytes)) or not isinstance(criteria, Sequence):
         raise ValueError("criteria must be a sequence of criterion mappings.")
@@ -80,7 +86,6 @@ def validate_criteria(criteria: Sequence[Mapping[str, Any]]) -> List[Dict[str, A
         if weight < 0:
             raise ValueError(f"Criterion {name!r} weight cannot be negative.")
         criterion["weight"] = weight
-        weights[arr_class] = weights.get(arr_class, 0.0) + weight
 
         band_index = criterion.get("band_index", 1)
         try:
@@ -111,9 +116,25 @@ def validate_criteria(criteria: Sequence[Mapping[str, Any]]) -> List[Dict[str, A
         criterion["resampling"] = resampling
 
         categories = criterion.get("categories")
-        if categories:
-            if not isinstance(categories, Mapping):
+        excluded = criterion.get("excluded_categories") or []
+        if isinstance(excluded, (str, bytes)) or not isinstance(excluded, Sequence):
+            raise ValueError(
+                f"Criterion {name!r} excluded_categories must be a list of codes."
+            )
+        excluded = sorted(
+            {_category_key(code) for code in excluded}, key=lambda code: float(code)
+        )
+        scope = str(criterion.get("exclude_scope") or "class").strip().lower()
+        if scope not in {"class", "all"}:
+            raise ValueError(
+                f"Criterion {name!r} exclude_scope must be 'class' or 'all'."
+            )
+        criterion["excluded_categories"] = excluded
+        criterion["exclude_scope"] = scope
+        if categories or excluded:
+            if categories and not isinstance(categories, Mapping):
                 raise ValueError(f"Criterion {name!r} categories must be a mapping.")
+            categories = categories or {}
             if resampling != "nearest":
                 raise ValueError(
                     f"Categorical criterion {name!r} must use nearest resampling."
@@ -127,6 +148,12 @@ def validate_criteria(criteria: Sequence[Mapping[str, Any]]) -> List[Dict[str, A
                         f"Criterion {name!r} category scores must be in [0, 1]."
                     )
                 normalized_categories[_category_key(category)] = score
+            overlap = set(normalized_categories) & set(excluded)
+            if overlap:
+                raise ValueError(
+                    f"Criterion {name!r} cannot both score and exclude "
+                    f"categories {sorted(overlap, key=float)}."
+                )
             criterion["categories"] = normalized_categories
             criterion["minimum"] = None
             criterion["maximum"] = None
@@ -140,6 +167,13 @@ def validate_criteria(criteria: Sequence[Mapping[str, Any]]) -> List[Dict[str, A
             criterion["minimum"] = minimum
             criterion["maximum"] = maximum
             criterion["categories"] = None
+        criterion["scores"] = criterion["categories"] is None or bool(
+            criterion["categories"]
+        )
+        if criterion["scores"]:
+            weights[arr_class] = weights.get(arr_class, 0.0) + weight
+        else:
+            criterion["weight"] = 0.0
         normalized.append(criterion)
 
     for arr_class, total in weights.items():
@@ -148,7 +182,8 @@ def validate_criteria(criteria: Sequence[Mapping[str, Any]]) -> List[Dict[str, A
                 f"Weights for {arr_class} criteria must have a positive total."
             )
     for criterion in normalized:
-        criterion["weight"] /= weights[criterion["arr_class"]]
+        if criterion["scores"]:
+            criterion["weight"] /= weights[criterion["arr_class"]]
     return normalized
 
 
@@ -365,6 +400,8 @@ def _metadata_criterion(item: Mapping[str, Any]) -> Dict[str, Any]:
             "minimum",
             "maximum",
             "categories",
+            "excluded_categories",
+            "exclude_scope",
             "resampling",
             "input_job_id",
             "profile_id",
@@ -389,7 +426,6 @@ def compute_prioritization(
     criteria: Sequence[Mapping[str, Any]],
     output_path: str,
     arr_band_index: int = 1,
-    exclusion_path: Optional[str] = None,
     land_type_path: Optional[str] = None,
     zones_path: Optional[str] = None,
     aoi=None,
@@ -402,6 +438,8 @@ def compute_prioritization(
     The output contains three Float32 score bands (Avoid, Reduce, Reverse) and
     a companion three-band Byte coverage raster. Missing inputs never become
     zero; any missing required criterion leaves that class pixel unscored.
+    Locations matching a criterion's excluded categories get a score of zero
+    and coverage code 2, regardless of other criteria.
     """
     normalized = validate_criteria(criteria)
     if not os.path.isdir(os.path.dirname(os.path.abspath(output_path))):
@@ -433,9 +471,21 @@ def compute_prioritization(
     criteria_by_class: Dict[int, List[Dict[str, Any]]] = {
         value: [] for value in ARR_CLASSES.values()
     }
+    exclusions_by_class: Dict[int, List[Dict[str, Any]]] = {
+        value: [] for value in ARR_CLASSES.values()
+    }
     for criterion in normalized:
         class_code = ARR_CLASSES[criterion["arr_class"]]
-        criteria_by_class[class_code].append(criterion)
+        if criterion["scores"]:
+            criteria_by_class[class_code].append(criterion)
+        if criterion["excluded_categories"]:
+            targets = (
+                ARR_CLASSES.values()
+                if criterion["exclude_scope"] == "all"
+                else (class_code,)
+            )
+            for target in targets:
+                exclusions_by_class[target].append(criterion)
         if criterion["field"]:
             features, _ = _prepare_vector(
                 criterion["path"],
@@ -454,11 +504,6 @@ def compute_prioritization(
             source_for_criterion[id(criterion)] = (raster_ds, raster_band)
             criterion_sources.append(raster_ds)
 
-    exclusion_ds = exclusion_band = None
-    if exclusion_path:
-        exclusion_ds, exclusion_band = ldn_planning._aligned_band(
-            exclusion_path, 1, arr_ds
-        )
     land_ds = land_band = None
     if land_type_path:
         land_ds, land_band = ldn_planning._aligned_band(land_type_path, 1, arr_ds)
@@ -491,7 +536,6 @@ def compute_prioritization(
         code: {
             "arr_area": 0.0,
             "excluded_area": 0.0,
-            "exclusion_mask_nodata_area": 0.0,
             "eligible_area": 0.0,
             "scored_area": 0.0,
             "score_area_sum": 0.0,
@@ -542,19 +586,7 @@ def compute_prioritization(
             )
             if aoi_mask is None:
                 aoi_mask = np.ones(arr_values.shape, dtype=bool)
-            exclusion_values = exclusion_valid = None
-            if exclusion_band is not None:
-                exclusion_values = exclusion_band.ReadAsArray(0, y_off, xsize, y_size)
-                exclusion_valid = _valid_values(
-                    exclusion_values, exclusion_band.GetNoDataValue()
-                )
             base = arr_valid & valid_class & aoi_mask
-            excluded = np.zeros(base.shape, dtype=bool)
-            exclusion_unknown = np.zeros(base.shape, dtype=bool)
-            if exclusion_band is not None:
-                exclusion_unknown = base & ~exclusion_valid
-                excluded = base & (~exclusion_valid | (exclusion_values > 0))
-            eligible = base & ~excluded
             areas = ldn_planning._compute_pixel_areas_km2(
                 gt, y_off, y_size, xsize, projection
             )
@@ -580,6 +612,7 @@ def compute_prioritization(
 
             normalized_values = {}
             criterion_validity = {}
+            criterion_excluded = {}
             for criterion in normalized:
                 if criterion["field"]:
                     raw = _rasterize_vector_block(
@@ -598,6 +631,13 @@ def compute_prioritization(
                     raw = source_band.ReadAsArray(0, y_off, xsize, y_size)
                     nodata = source_band.GetNoDataValue()
                 is_valid = _valid_values(raw, nodata)
+                if criterion["excluded_categories"]:
+                    criterion_excluded[id(criterion)] = is_valid & np.isin(
+                        raw,
+                        [float(code) for code in criterion["excluded_categories"]],
+                    )
+                if not criterion["scores"]:
+                    continue
                 if criterion["categories"]:
                     normalized_array = np.full(raw.shape, np.nan, dtype=np.float64)
                     for category, score in criterion["categories"].items():
@@ -616,18 +656,18 @@ def compute_prioritization(
                 criterion_validity[id(criterion)] = is_valid
 
             score_blocks = {}
+            excluded_blocks = {}
             for class_code, class_criteria in criteria_by_class.items():
-                class_mask = eligible & (arr_values == class_code)
+                in_class = base & (arr_values == class_code)
+                excluded = np.zeros(base.shape, dtype=bool)
+                for criterion in exclusions_by_class[class_code]:
+                    excluded |= criterion_excluded[id(criterion)]
+                excluded &= in_class
+                excluded_blocks[class_code] = excluded
+                class_mask = in_class & ~excluded
                 acc = class_acc[class_code]
-                acc["arr_area"] += float(
-                    np.sum(areas[base & (arr_values == class_code)])
-                )
-                acc["excluded_area"] += float(
-                    np.sum(areas[excluded & (arr_values == class_code)])
-                )
-                acc["exclusion_mask_nodata_area"] += float(
-                    np.sum(areas[exclusion_unknown & (arr_values == class_code)])
-                )
+                acc["arr_area"] += float(np.sum(areas[in_class]))
+                acc["excluded_area"] += float(np.sum(areas[excluded]))
                 acc["eligible_area"] += float(np.sum(areas[class_mask]))
                 acc["pixels"] += int(np.count_nonzero(class_mask))
                 if not class_criteria:
@@ -723,13 +763,15 @@ def compute_prioritization(
                 class_criteria = criteria_by_class[class_code]
                 score_array = np.full(arr_values.shape, NODATA, dtype=np.float32)
                 coverage_array = np.full(arr_values.shape, 255, dtype=np.uint8)
-                class_mask = eligible & (arr_values == class_code)
+                excluded = excluded_blocks[class_code]
+                class_mask = base & (arr_values == class_code) & ~excluded
                 coverage_array[class_mask] = 0
-                coverage_array[excluded & (arr_values == class_code)] = 2
                 if class_criteria:
                     complete, weighted = score_blocks[class_code]
                     score_array[complete] = weighted[complete].astype(np.float32)
                     coverage_array[complete] = 1
+                score_array[excluded] = 0.0
+                coverage_array[excluded] = 2
                 score_band.WriteArray(score_array, 0, y_off)
                 coverage_band.WriteArray(coverage_array, 0, y_off)
 
@@ -753,8 +795,6 @@ def compute_prioritization(
             ],
             "arr_path": arr_path,
             "arr_sha256": _sha256(arr_path),
-            "exclusion_path": exclusion_path,
-            "exclusion_sha256": (_sha256(exclusion_path) if exclusion_path else None),
             "land_type_path": land_type_path,
             "land_type_sha256": (_sha256(land_type_path) if land_type_path else None),
             "zones_path": zones_path,
@@ -791,8 +831,6 @@ def compute_prioritization(
         score_ds = None
         coverage_ds = None
         arr_ds = None
-        if exclusion_ds is not None:
-            exclusion_ds = None
         if land_ds is not None:
             land_ds = None
         source_for_criterion.clear()
@@ -804,7 +842,6 @@ def compute_prioritization(
         class_summary[CLASS_NAMES[class_code]] = {
             "arr_area_km2": acc["arr_area"],
             "excluded_area_km2": acc["excluded_area"],
-            "exclusion_mask_nodata_area_km2": acc["exclusion_mask_nodata_area"],
             "eligible_area_km2": acc["eligible_area"],
             "scored_area_km2": scored_area,
             "coverage_fraction": (
@@ -878,7 +915,7 @@ def compute_prioritization(
         "coverage_codes": {
             0: "eligible but unscored (incomplete required criteria)",
             1: "complete-case score available",
-            2: "excluded by hard exclusion mask",
+            2: "excluded (priority zero; never selected)",
             255: "outside ARR/AOI or NoData",
         },
         "scoring_policy": "complete_case_weighted_mean",
@@ -901,8 +938,13 @@ def select_priority_areas(
     selections: Mapping[str, Mapping[str, Any]],
     progress_callback=None,
     killed_callback=None,
+    coverage_path: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], str]:
-    """Select score-threshold or deterministic top-area candidates by ARR class."""
+    """Select score-threshold or deterministic top-area candidates by ARR class.
+
+    When ``coverage_path`` is given, locations with coverage code 2 (excluded)
+    are never selected, even though their priority score is zero.
+    """
     if not isinstance(selections, Mapping) or not selections:
         raise ValueError("selections must map ARR classes to selection settings.")
     if not os.path.isdir(os.path.dirname(os.path.abspath(output_path))):
@@ -940,6 +982,17 @@ def select_priority_areas(
     projection = score_ds.GetProjection()
     xsize, ysize = score_ds.RasterXSize, score_ds.RasterYSize
     score_bands = [score_ds.GetRasterBand(code) for code in (1, 2, 3)]
+    coverage_ds = coverage_bands = None
+    if coverage_path:
+        coverage_ds = gdal.Open(str(coverage_path))
+        if (
+            coverage_ds is None
+            or coverage_ds.RasterCount < 3
+            or coverage_ds.RasterXSize != xsize
+            or coverage_ds.RasterYSize != ysize
+        ):
+            raise RuntimeError("Coverage raster must match the three-band score grid.")
+        coverage_bands = [coverage_ds.GetRasterBand(code) for code in (1, 2, 3)]
     if os.path.abspath(output_path) == os.path.abspath(score_path):
         raise ValueError("Selection output must not overwrite the score raster.")
     selection_db = f"{output_path}.selection.sqlite"
@@ -978,6 +1031,11 @@ def select_priority_areas(
                 if band_nodata is None:
                     band_nodata = score_nd
                 valid = _valid_values(values, band_nodata)
+                if coverage_bands is not None:
+                    coverage = coverage_bands[class_code - 1].ReadAsArray(
+                        0, y_off, xsize, y_size
+                    )
+                    valid &= coverage != 2
                 if not np.any(valid):
                     continue
                 row_indices, col_indices = np.where(valid)
@@ -1126,11 +1184,15 @@ def select_priority_areas(
         except OSError:
             pass
         score_ds = None
+        coverage_bands = None
+        coverage_ds = None
 
     summary = {
         "selection_path": output_path,
         "score_path": score_path,
         "score_sha256": score_sha256,
+        "coverage_path": coverage_path,
+        "excludes_coverage_code": 2 if coverage_path else None,
         "selections": class_summaries,
         "tie_rule": "score descending, then row-major pixel order",
         "selection_policy": (
