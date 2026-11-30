@@ -9,6 +9,7 @@ pytest.importorskip("osgeo.gdal")
 pytest.importorskip("osgeo.ogr")
 
 from osgeo import gdal, ogr, osr
+
 from te_algorithms.gdal import util
 from te_algorithms.gdal.land_deg import ldn_priority, ldn_priority_inputs
 
@@ -72,27 +73,10 @@ def test_land_cover_legend_preferences_preserve_codes_and_validate_scores():
     assert ldn_priority_inputs.land_cover_category_scores(
         nesting, {10: 0, "30": 0.75}
     ) == {"10": 0.0, "30": 0.75}
-    assert ldn_priority_inputs.land_cover_category_scores(
-        nesting, {40: 0.5}, allowed_codes={40}
-    ) == {"40": 0.5}
     with pytest.raises(ValueError, match="not in the legend"):
         ldn_priority_inputs.land_cover_category_scores(nesting, {20: 1})
     with pytest.raises(ValueError, match=r"\[0, 1\]"):
         ldn_priority_inputs.land_cover_category_scores(nesting, {10: 2})
-
-
-def test_land_cover_observed_codes_scan_excludes_nodata(tmp_path):
-    path = tmp_path / "land-cover.tif"
-    _write_raster(
-        path,
-        np.array([[10, 30], [40, -32768]], dtype=np.int16),
-        dtype=gdal.GDT_Int16,
-    )
-    assert ldn_priority_inputs.land_cover_observed_codes(str(path), 1) == {
-        10,
-        30,
-        40,
-    }
 
 
 def _inputs(tmp_path):

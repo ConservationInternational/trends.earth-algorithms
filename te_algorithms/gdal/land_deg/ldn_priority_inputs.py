@@ -29,52 +29,9 @@ def land_cover_legend_classes(nesting) -> list[dict]:
     ]
 
 
-def land_cover_observed_codes(path: str, band_index: int) -> set[int]:
-    """Scan a categorical raster band blockwise for exact land-cover codes."""
-    from osgeo import gdal
-
-    dataset = gdal.Open(str(path), gdal.GA_ReadOnly)
-    if dataset is None:
-        raise ValueError(f"Cannot open land-cover raster: {path}")
-    band = dataset.GetRasterBand(int(band_index))
-    if band is None:
-        raise ValueError(f"Land-cover raster has no band {band_index}.")
-    nodata = band.GetNoDataValue()
-    codes = set()
-    block_width, block_height = band.GetBlockSize()
-    block_width = max(block_width, 1)
-    block_height = max(block_height, 1)
-    for y_offset in range(0, dataset.RasterYSize, block_height):
-        height = min(block_height, dataset.RasterYSize - y_offset)
-        for x_offset in range(0, dataset.RasterXSize, block_width):
-            width = min(block_width, dataset.RasterXSize - x_offset)
-            values = band.ReadAsArray(x_offset, y_offset, width, height)
-            if values is None:
-                raise ValueError(
-                    f"Cannot read land-cover raster block at {x_offset}, {y_offset}."
-                )
-            unique = np.unique(values[np.isfinite(values)])
-            for value in unique:
-                if nodata is not None and value == nodata:
-                    continue
-                code = int(value)
-                if value != code:
-                    raise ValueError(
-                        f"Land-cover raster contains non-integer class code {value}."
-                    )
-                codes.add(code)
-    dataset = None
-    return codes
-
-
-def land_cover_category_scores(
-    nesting, preferences, allowed_codes=()
-) -> dict[str, float]:
+def land_cover_category_scores(nesting, preferences) -> dict[str, float]:
     """Validate class preferences against a stored legend and normalize its keys."""
-    classes = land_cover_legend_classes(nesting)
-    valid_codes = {item["code"] for item in classes} | {
-        int(code) for code in allowed_codes
-    }
+    valid_codes = {item["code"] for item in land_cover_legend_classes(nesting)}
     scores = {}
     for code, score in preferences.items():
         if isinstance(code, bool):
