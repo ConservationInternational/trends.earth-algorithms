@@ -239,6 +239,47 @@ def test_compute_scores_complete_case_coverage_and_provenance(tmp_path):
     coverage_ds = None
 
 
+def test_unspecified_categories_default_to_zero_but_missing_data_unscored(tmp_path):
+    arr_path = tmp_path / "arr.tif"
+    values_path = tmp_path / "categories.tif"
+    _write_raster(arr_path, np.array([[1, 1, 1]], dtype=np.int16), gdal.GDT_Int16)
+    _write_raster(
+        values_path,
+        np.array([[20, 10, -32768]], dtype=np.int16),
+        gdal.GDT_Int16,
+    )
+    criteria = [
+        _criterion(
+            values_path,
+            "avoid",
+            categories={"10": 1.0},
+            minimum=None,
+            maximum=None,
+        )
+    ]
+
+    score_path = tmp_path / "category_scores.tif"
+    summary, _ = ldn_priority.compute_prioritization(
+        str(arr_path), criteria, str(score_path)
+    )
+    score_ds = gdal.Open(str(score_path))
+    scores = score_ds.GetRasterBand(1).ReadAsArray()
+    score_ds = None
+    coverage_ds = gdal.Open(summary["coverage_path"])
+    coverage = coverage_ds.GetRasterBand(1).ReadAsArray()
+    coverage_ds = None
+    assert scores.tolist() == [[0.0, 1.0, -32768.0]]
+    assert coverage.tolist() == [[1, 1, 0]]
+
+    selection, _ = ldn_priority.select_priority_areas(
+        str(score_path),
+        str(tmp_path / "selected_categories.tif"),
+        {"avoid": {"mode": "threshold", "threshold": 0.0}},
+        coverage_path=summary["coverage_path"],
+    )
+    assert selection["selections"]["avoid"]["selected_pixels"] == 2
+
+
 def test_land_type_summary_uses_supplied_labels(tmp_path):
     arr_path, _, criteria = _inputs(tmp_path)
     land_type_path = tmp_path / "land_types.tif"
@@ -318,7 +359,7 @@ def test_excluded_categories_score_zero_and_are_never_selected(tmp_path):
     land_cover_path = tmp_path / "land_cover.tif"
     _write_raster(
         land_cover_path,
-        np.array([[-32768, 20, 10], [20, 30, 10]], dtype=np.int16),
+        np.array([[10, 20, 10], [20, 30, 10]], dtype=np.int16),
         dtype=gdal.GDT_Int16,
     )
     criteria += [
@@ -339,7 +380,7 @@ def test_excluded_categories_score_zero_and_are_never_selected(tmp_path):
         ),
     ]
     normalized = ldn_priority.validate_criteria(criteria)
-    assert normalized[3]["weight"] == 0.0
+    assert normalized[3]["weight"] == pytest.approx(0.5)
     assert normalized[1]["weight"] == pytest.approx(0.5)
 
     score_path = tmp_path / "excluded.tif"
@@ -354,8 +395,7 @@ def test_excluded_categories_score_zero_and_are_never_selected(tmp_path):
         [coverage_ds.GetRasterBand(code).ReadAsArray() for code in (1, 2, 3)]
     )
     coverage_ds = None
-    # Missing exclusion values do not leave a location unscored.
-    assert coverage[0, 0, 0] == 1
+    assert (scores[0, 0, 0], coverage[0, 0, 0]) == (0.0, 1)
     assert (scores[0, 0, 1], coverage[0, 0, 1]) == (0.0, 2)
     assert (scores[1, 1, 0], coverage[1, 1, 0]) == (0.0, 2)
     assert scores[1, 0, 2] == pytest.approx(0.75)
@@ -474,6 +514,46 @@ def test_top_area_never_exceeds_cap_and_skips_pixels_that_do_not_fit(tmp_path):
     ds = gdal.Open(empty_path)
     assert not np.any(ds.GetRasterBand(1).ReadAsArray() == 3)
     ds = None
+
+
+def test_priority_area_limit_selects_within_spatial_targets(tmp_path):
+    score_path = tmp_path / "spatial_target_scores.tif"
+    ds = gdal.GetDriverByName("GTiff").Create(
+        str(score_path), 3, 1, 3, gdal.GDT_Float32
+    )
+    geotransform = (0, 1, 0, 1, 0, -1)
+    ds.SetGeoTransform(geotransform)
+    srs = osr.SpatialReference()
+    srs.ImportFromEPSG(4326)
+    projection = srs.ExportToWkt()
+    ds.SetProjection(projection)
+    for band_index in (1, 2, 3):
+        band = ds.GetRasterBand(band_index)
+        band.SetNoDataValue(-32768)
+        band.Fill(-32768)
+    ds.GetRasterBand(1).WriteArray(np.array([[1.0, 0.9, 0.8]], dtype=np.float32))
+    ds = None
+
+    pixel_area = ldn_priority.ldn_planning._compute_pixel_areas_km2(
+        geotransform, 0, 1, 3, projection
+    )[0, 0]
+    target = {
+        "wkt_geometry": "POLYGON ((1 0, 3 0, 3 1, 1 1, 1 0))",
+        "geometry_crs": projection,
+    }
+    summary, mask_path = ldn_priority.select_priority_areas(
+        str(score_path),
+        str(tmp_path / "spatial_target_selection.tif"),
+        {"avoid": {"mode": "area", "area_km2": pixel_area}},
+        spatial_targets=[target],
+    )
+
+    assert summary["selections"]["avoid"]["selected_pixels"] == 1
+    assert summary["selections"]["avoid"]["selected_area_km2"] <= pixel_area
+    ds = gdal.Open(mask_path)
+    selected = ds.GetRasterBand(1).ReadAsArray()
+    ds = None
+    assert selected.tolist() == [[0, 1, 0]]
 
 
 def test_provenance_hash_includes_vrt_referenced_raster(tmp_path):

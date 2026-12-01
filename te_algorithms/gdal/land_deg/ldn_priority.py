@@ -167,8 +167,10 @@ def validate_criteria(criteria: Sequence[Mapping[str, Any]]) -> List[Dict[str, A
             criterion["minimum"] = minimum
             criterion["maximum"] = maximum
             criterion["categories"] = None
-        criterion["scores"] = criterion["categories"] is None or bool(
-            criterion["categories"]
+        criterion["scores"] = (
+            criterion["categories"] is None
+            or bool(criterion["categories"])
+            or bool(criterion["excluded_categories"])
         )
         if criterion["scores"]:
             weights[arr_class] = weights.get(arr_class, 0.0) + weight
@@ -638,11 +640,10 @@ def compute_prioritization(
                     )
                 if not criterion["scores"]:
                     continue
-                if criterion["categories"]:
-                    normalized_array = np.full(raw.shape, np.nan, dtype=np.float64)
+                if criterion["categories"] is not None:
+                    normalized_array = np.zeros(raw.shape, dtype=np.float64)
                     for category, score in criterion["categories"].items():
                         normalized_array[is_valid & (raw == float(category))] = score
-                    is_valid &= np.isfinite(normalized_array)
                 else:
                     normalized_array = np.clip(
                         (raw.astype(np.float64) - criterion["minimum"])
@@ -932,6 +933,67 @@ def compute_prioritization(
     return summary, output_path
 
 
+def _rasterize_spatial_targets(score_ds, spatial_targets, output_path):
+    if not spatial_targets:
+        raise ValueError("At least one spatial target is required.")
+
+    projection = score_ds.GetProjection()
+    if not projection:
+        raise ValueError("Priority raster has no valid CRS.")
+    target_srs = osr.SpatialReference()
+    if target_srs.ImportFromWkt(projection) != 0:
+        raise ValueError("Priority raster has no valid CRS.")
+    target_srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+
+    memory_ds = ogr.GetDriverByName("Memory").CreateDataSource("spatial_targets")
+    layer = memory_ds.CreateLayer("targets", srs=target_srs, geom_type=ogr.wkbUnknown)
+    for index, target in enumerate(spatial_targets):
+        geometry = ldn_planning._target_geometry_in_reference_crs(
+            target, index, projection
+        )
+        if geometry is None:
+            raise ValueError(f"Spatial target {index} has invalid or empty geometry.")
+        feature = ogr.Feature(layer.GetLayerDefn())
+        feature.SetGeometry(geometry)
+        if layer.CreateFeature(feature) != 0:
+            raise RuntimeError(f"Could not add spatial target {index}.")
+        feature = None
+
+    xsize, ysize = score_ds.RasterXSize, score_ds.RasterYSize
+    mask_path = f"{output_path}.spatial-targets.tif"
+    try:
+        os.remove(mask_path)
+    except FileNotFoundError:
+        pass
+    mask_ds = gdal.GetDriverByName("GTiff").Create(
+        mask_path,
+        xsize,
+        ysize,
+        1,
+        gdal.GDT_Byte,
+        options=["COMPRESS=LZW", "TILED=YES", "BIGTIFF=IF_SAFER"],
+    )
+    if mask_ds is None:
+        raise RuntimeError("Could not create the spatial-target mask.")
+    mask_ds.SetGeoTransform(score_ds.GetGeoTransform())
+    mask_ds.SetProjection(projection)
+    mask_band = mask_ds.GetRasterBand(1)
+    mask_band.SetNoDataValue(0)
+    mask_band.Fill(0)
+    if gdal.RasterizeLayer(mask_ds, [1], layer, burn_values=[1]) != 0:
+        mask_ds = None
+        memory_ds = None
+        try:
+            os.remove(mask_path)
+        except OSError:
+            pass
+        raise RuntimeError("Could not rasterize spatial targets.")
+    mask_ds.FlushCache()
+    mask_ds = None
+    memory_ds = None
+    return mask_path
+
+
 def select_priority_areas(
     score_path: str,
     output_path: str,
@@ -939,11 +1001,14 @@ def select_priority_areas(
     progress_callback=None,
     killed_callback=None,
     coverage_path: Optional[str] = None,
+    spatial_targets: Optional[Sequence[Mapping[str, Any]]] = None,
 ) -> Tuple[Dict[str, Any], str]:
-    """Select score-threshold or deterministic top-area candidates by ARR class.
+    """Select score-threshold or deterministic top-area pixels by ARR class.
 
     When ``coverage_path`` is given, locations with coverage code 2 (excluded)
     are never selected, even though their priority score is zero.
+    When ``spatial_targets`` is given, selection occurs only within those
+    geometries; area limits are applied to the eligible pixels inside them.
     """
     if not isinstance(selections, Mapping) or not selections:
         raise ValueError("selections must map ARR classes to selection settings.")
@@ -1016,7 +1081,18 @@ def select_priority_areas(
     if score_nd is None:
         score_nd = NODATA
     output = None
+    spatial_mask_path = None
+    spatial_mask_ds = None
+    spatial_mask_band = None
     try:
+        if spatial_targets is not None:
+            spatial_mask_path = _rasterize_spatial_targets(
+                score_ds, spatial_targets, output_path
+            )
+            spatial_mask_ds = gdal.Open(spatial_mask_path)
+            if spatial_mask_ds is None:
+                raise RuntimeError("Could not read the spatial-target mask.")
+            spatial_mask_band = spatial_mask_ds.GetRasterBand(1)
         for y_off in range(0, ysize, BLOCK_SIZE):
             if killed_callback and killed_callback():
                 raise RuntimeError("Area selection cancelled.")
@@ -1036,6 +1112,9 @@ def select_priority_areas(
                         0, y_off, xsize, y_size
                     )
                     valid &= coverage != 2
+                if spatial_mask_band is not None:
+                    spatial = spatial_mask_band.ReadAsArray(0, y_off, xsize, y_size)
+                    valid &= spatial == 1
                 if not np.any(valid):
                     continue
                 row_indices, col_indices = np.where(valid)
@@ -1186,6 +1265,12 @@ def select_priority_areas(
         score_ds = None
         coverage_bands = None
         coverage_ds = None
+        spatial_mask_ds = None
+        if spatial_mask_path:
+            try:
+                os.remove(spatial_mask_path)
+            except OSError:
+                pass
 
     summary = {
         "selection_path": output_path,

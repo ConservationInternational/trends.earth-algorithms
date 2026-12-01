@@ -1692,6 +1692,24 @@ def apply_scenario(
         "avoid": [ARR_AVOID],
         "auto": [ARR_REVERSE, ARR_REDUCE, ARR_AVOID],
     }
+    priority_selection_masks = {}
+    for path in {
+        target.get("priority_selection_mask_path")
+        for target in targets
+        if target.get("priority_selection_mask_path")
+    }:
+        mask_ds, mask_band = _aligned_band(path, 1, arr_ds)
+        values = mask_band.ReadAsArray()
+        mask_nd = mask_band.GetNoDataValue()
+        if mask_nd is None:
+            mask_nd = ARR_NODATA
+        valid_values = set(int(value) for value in np.unique(values))
+        if not valid_values <= {int(mask_nd), 0, ARR_AVOID, ARR_REDUCE, ARR_REVERSE}:
+            raise ValueError(
+                "Priority selection mask contains values outside 0, 1, 2, 3."
+            )
+        priority_selection_masks[path] = values
+        mask_ds = None
 
     per_target_stats = []
     skipped_targets = []
@@ -1806,6 +1824,23 @@ def apply_scenario(
         rs, re, cs, ce = row_min, row_max + 1, col_min, col_max + 1
         arr_win = arr_full[rs:re, cs:ce]
         areas_win = pixel_areas[rs:re, cs:ce]
+        priority_selection_path = target.get("priority_selection_mask_path")
+        if priority_selection_path:
+            if intervention == "auto":
+                selected_pixels = priority_selection_masks[priority_selection_path][
+                    rs:re, cs:ce
+                ] > 0
+            else:
+                expected_class = {
+                    "avoid": ARR_AVOID,
+                    "reduce": ARR_REDUCE,
+                    "reverse": ARR_REVERSE,
+                }[intervention]
+                selected_pixels = (
+                    priority_selection_masks[priority_selection_path][rs:re, cs:ce]
+                    == expected_class
+                )
+            mask_win &= selected_pixels
         if selected_mask_path:
             selected = mask_win
             eligible_selected = (

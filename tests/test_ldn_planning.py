@@ -688,6 +688,43 @@ class TestApplyScenario(unittest.TestCase):
             reverse["area_treated_km2"] / avoid["area_treated_km2"], 2, delta=0.01
         )
 
+    def test_priority_selection_mask_filters_spatial_targets(self):
+        selected_mask = os.path.join(self.tmpdir, "selected_priority.tif")
+        values = np.zeros((5, 5), dtype=np.int16)
+        values[0, 0] = 3
+        _write_raster(values, selected_mask, nodata=-32768)
+        summary, _ = ldn_planning.apply_scenario(
+            self.arr_path,
+            targets=[
+                {
+                    "wkt_geometry": self._full_wkt(),
+                    "intervention": "reverse",
+                    "effectiveness": 1.0,
+                    "priority_selection_mask_path": selected_mask,
+                }
+            ],
+            output_path=os.path.join(self.tmpdir, "priority_filtered_scenario.tif"),
+        )
+        full_summary, _ = ldn_planning.apply_scenario(
+            self.arr_path,
+            targets=[
+                {
+                    "wkt_geometry": self._full_wkt(),
+                    "intervention": "reverse",
+                    "effectiveness": 1.0,
+                }
+            ],
+            output_path=os.path.join(self.tmpdir, "unfiltered_scenario.tif"),
+        )
+        self.assertAlmostEqual(
+            summary["gains_km2_reverse"],
+            summary["per_target"][0]["gains_km2"],
+            places=5,
+        )
+        self.assertLess(
+            summary["gains_km2_reverse"], full_summary["gains_km2_reverse"]
+        )
+
     def test_polygon_crs_and_aoi_are_transformed_to_arr_grid(self):
         polygon = ogr.CreateGeometryFromWkt(self._full_wkt())
         source_srs = osr.SpatialReference()
