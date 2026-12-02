@@ -26,7 +26,7 @@ _c_align = Alignment(horizontal="center")
 
 
 def save_priority_reports(path: Path, summary: dict, params: dict) -> dict:
-    """Write the priority or candidate summary and its settings to JSON and Excel."""
+    """Write a priority summary and its settings to JSON and Excel."""
     path = Path(path)
     report = {"summary": summary, "parameters": params}
     with open(path.with_suffix(".json"), "w", encoding="utf-8") as target:
