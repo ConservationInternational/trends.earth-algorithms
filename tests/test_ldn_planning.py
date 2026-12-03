@@ -616,7 +616,7 @@ class TestApplyScenario(unittest.TestCase):
         self.assertAlmostEqual(summary["total_gains_km2"], 0.0, places=3)
         self.assertAlmostEqual(summary["total_avoided_losses_km2"], 0.0, places=3)
 
-    def test_raster_mask_target_and_effectiveness_validation(self):
+    def test_polygon_priority_selection_and_effectiveness_validation(self):
         selected_mask = os.path.join(self.tmpdir, "selected.tif")
         _write_raster(
             np.array(
@@ -633,8 +633,8 @@ class TestApplyScenario(unittest.TestCase):
             nodata=-32768,
         )
         target = {
-            "selected_mask_path": selected_mask,
-            "band": 1,
+            "wkt_geometry": self._full_wkt(),
+            "priority_selection_mask_path": selected_mask,
             "intervention": "reverse",
             "effectiveness": 0.0,
         }
@@ -654,14 +654,15 @@ class TestApplyScenario(unittest.TestCase):
             )
         target["effectiveness"] = 1.0
         target["intervention"] = "reduce"
-        with self.assertRaisesRegex(ValueError, "does not match"):
-            ldn_planning.apply_scenario(
-                self.arr_path,
-                targets=[target],
-                output_path=os.path.join(self.tmpdir, "mismatched_mask.tif"),
-            )
+        summary, _ = ldn_planning.apply_scenario(
+            self.arr_path,
+            targets=[target],
+            output_path=os.path.join(self.tmpdir, "other_class.tif"),
+        )
+        self.assertEqual(summary["total_gains_km2"], 0)
+        self.assertEqual(summary["total_avoided_losses_km2"], 0)
 
-    def test_multi_class_mask_targets_use_only_their_class(self):
+    def test_polygon_interventions_use_only_their_selected_class(self):
         selected_mask = os.path.join(self.tmpdir, "selected_multi.tif")
         values = np.zeros((5, 5), dtype=np.int16)
         values[0, 0] = values[1, 1] = 3
@@ -669,7 +670,8 @@ class TestApplyScenario(unittest.TestCase):
         _write_raster(values, selected_mask, nodata=-32768)
         targets = [
             {
-                "selected_mask_path": selected_mask,
+                "wkt_geometry": self._full_wkt(),
+                "priority_selection_mask_path": selected_mask,
                 "intervention": intervention,
                 "effectiveness": 1.0,
             }
@@ -721,9 +723,7 @@ class TestApplyScenario(unittest.TestCase):
             summary["per_target"][0]["gains_km2"],
             places=5,
         )
-        self.assertLess(
-            summary["gains_km2_reverse"], full_summary["gains_km2_reverse"]
-        )
+        self.assertLess(summary["gains_km2_reverse"], full_summary["gains_km2_reverse"])
 
     def test_polygon_crs_and_aoi_are_transformed_to_arr_grid(self):
         polygon = ogr.CreateGeometryFromWkt(self._full_wkt())

@@ -1567,7 +1567,7 @@ def _target_geometry_in_reference_crs(
     geometry = ogr.CreateGeometryFromWkt(wkt) if wkt else None
     if geometry is None or geometry.IsEmpty() or not geometry.IsValid():
         return None
-    geometry_crs = target.get("geometry_crs", target.get("srs"))
+    geometry_crs = target.get("geometry_crs")
     if geometry_crs:
         source_srs = osr.SpatialReference()
         if source_srs.SetFromUserInput(str(geometry_crs)) != 0:
@@ -1619,7 +1619,6 @@ def apply_scenario(
       - *reverse*: restoration on degraded land → counterbalancing GAINS.
       - *reduce* : SLM on at-risk land          → AVOIDED LOSSES (not gains).
       - *avoid*  : protection of healthy land    → AVOIDED LOSSES (not gains).
-      - *auto*   : per-pixel intervention follows the pixel's ARR class.
 
     Args:
         arr_path: ARR raster from ``compute_arr_classification``.
@@ -1690,7 +1689,6 @@ def apply_scenario(
         "reverse": [ARR_REVERSE],
         "reduce": [ARR_REDUCE],
         "avoid": [ARR_AVOID],
-        "auto": [ARR_REVERSE, ARR_REDUCE, ARR_AVOID],
     }
     priority_selection_masks = {}
     for path in {
@@ -1718,156 +1716,78 @@ def apply_scenario(
     for t_idx, target in enumerate(targets):
         if killed_callback and killed_callback():
             raise RuntimeError("Scenario calculation cancelled.")
-        intervention = str(target.get("intervention", "reverse")).lower()
+        intervention = str(target.get("intervention", "")).lower()
         if intervention not in intervention_class:
             raise ValueError(
                 f"Target {t_idx} has unknown intervention '{intervention}'."
             )
-        effectiveness = _validate_effectiveness(target.get("effectiveness", 1.0), t_idx)
+        effectiveness = _validate_effectiveness(target.get("effectiveness"), t_idx)
         pct = int(round(effectiveness * 100))
 
-        selected_mask_path = target.get("selected_mask_path")
-        selected_mask = None
-        if selected_mask_path:
-            mask_ds, mask_band = _aligned_band(
-                selected_mask_path,
-                int(target.get("band", 1)),
-                arr_ds,
-            )
-            selected_values = mask_band.ReadAsArray()
-            mask_nd = mask_band.GetNoDataValue()
-            if mask_nd is None:
-                mask_nd = ARR_NODATA
-            mask_valid = np.isfinite(selected_values) & (selected_values != mask_nd)
-            if np.any(
-                selected_values[mask_valid] != np.floor(selected_values[mask_valid])
-            ):
-                raise ValueError(
-                    f"Target {t_idx} selected mask must use integer codes."
-                )
-            valid_mask_values = set(
-                int(value) for value in np.unique(selected_values[mask_valid])
-            )
-            if not valid_mask_values <= {0, ARR_AVOID, ARR_REDUCE, ARR_REVERSE}:
-                raise ValueError(
-                    f"Target {t_idx} selected mask contains values outside 0, 1, 2, 3."
-                )
-            selected_mask = np.where(mask_valid, selected_values, ARR_NODATA).astype(
-                np.int16
-            )
-            expected_classes = {
-                "avoid": ARR_AVOID,
-                "reduce": ARR_REDUCE,
-                "reverse": ARR_REVERSE,
-            }
-            # One candidate mask may hold several classes; each class target
-            # uses only its own pixels but must select at least one of them.
-            if (
-                intervention != "auto"
-                and expected_classes[intervention] not in valid_mask_values
-            ):
-                raise ValueError(
-                    f"Target {t_idx} intervention does not match its selected mask class."
-                )
-        else:
-            geom = _target_geometry_in_reference_crs(target, t_idx, proj)
-        if not selected_mask_path and geom is None:
+        geom = _target_geometry_in_reference_crs(target, t_idx, proj)
+        if geom is None:
             skipped_targets.append(
                 {"target_index": t_idx, "reason": "invalid or empty geometry"}
             )
             logger.warning("Target %d: invalid or empty geometry, skipping", t_idx)
             continue
 
-        if selected_mask_path:
-            row_min, row_max, col_min, col_max = 0, ysize - 1, 0, xsize - 1
-        else:
-            env = geom.GetEnvelope()
-            col_min = max(0, int((env[0] - gt[0]) / gt[1]))
-            col_max = min(xsize - 1, int(math.ceil((env[1] - gt[0]) / gt[1])))
-            row_min = max(0, int((env[3] - gt[3]) / gt[5]))
-            row_max = min(ysize - 1, int(math.ceil((env[2] - gt[3]) / gt[5])))
-            if col_max < col_min or row_max < row_min:
-                skipped_targets.append(
-                    {"target_index": t_idx, "reason": "outside ARR raster"}
-                )
-                continue
+        env = geom.GetEnvelope()
+        col_min = max(0, int((env[0] - gt[0]) / gt[1]))
+        col_max = min(xsize - 1, int(math.ceil((env[1] - gt[0]) / gt[1])))
+        row_min = max(0, int((env[3] - gt[3]) / gt[5]))
+        row_max = min(ysize - 1, int(math.ceil((env[2] - gt[3]) / gt[5])))
+        if col_max < col_min or row_max < row_min:
+            skipped_targets.append(
+                {"target_index": t_idx, "reason": "outside ARR raster"}
+            )
+            continue
         win_w = col_max - col_min + 1
         win_h = row_max - row_min + 1
 
-        if selected_mask_path:
-            mask_win = selected_mask[row_min : row_max + 1, col_min : col_max + 1]
-        else:
-            mask_ds = mem_drv.Create("", win_w, win_h, 1, gdal.GDT_Byte)
-            win_gt = (
-                gt[0] + col_min * gt[1],
-                gt[1],
-                0.0,
-                gt[3] + row_min * gt[5],
-                0.0,
-                gt[5],
-            )
-            mask_ds.SetGeoTransform(win_gt)
-            mask_ds.SetProjection(proj)
-            mask_ds.GetRasterBand(1).Fill(0)
-            tmp_ds = ogr.GetDriverByName("Memory").CreateDataSource("tmp")
-            srs = osr.SpatialReference()
-            srs.ImportFromWkt(proj)
-            tmp_lyr = tmp_ds.CreateLayer("tmp", srs=srs, geom_type=ogr.wkbUnknown)
-            tmp_feat = ogr.Feature(tmp_lyr.GetLayerDefn())
-            tmp_feat.SetGeometry(geom)
-            tmp_lyr.CreateFeature(tmp_feat)
-            if gdal.RasterizeLayer(mask_ds, [1], tmp_lyr, burn_values=[1]) != 0:
-                raise RuntimeError(f"Could not rasterize target {t_idx}.")
-            mask_win = mask_ds.GetRasterBand(1).ReadAsArray() == 1
-            del mask_ds, tmp_ds
+        mask_ds = mem_drv.Create("", win_w, win_h, 1, gdal.GDT_Byte)
+        win_gt = (
+            gt[0] + col_min * gt[1],
+            gt[1],
+            0.0,
+            gt[3] + row_min * gt[5],
+            0.0,
+            gt[5],
+        )
+        mask_ds.SetGeoTransform(win_gt)
+        mask_ds.SetProjection(proj)
+        mask_ds.GetRasterBand(1).Fill(0)
+        tmp_ds = ogr.GetDriverByName("Memory").CreateDataSource("tmp")
+        srs = osr.SpatialReference()
+        srs.ImportFromWkt(proj)
+        tmp_lyr = tmp_ds.CreateLayer("tmp", srs=srs, geom_type=ogr.wkbUnknown)
+        tmp_feat = ogr.Feature(tmp_lyr.GetLayerDefn())
+        tmp_feat.SetGeometry(geom)
+        tmp_lyr.CreateFeature(tmp_feat)
+        if gdal.RasterizeLayer(mask_ds, [1], tmp_lyr, burn_values=[1]) != 0:
+            raise RuntimeError(f"Could not rasterize target {t_idx}.")
+        mask_win = mask_ds.GetRasterBand(1).ReadAsArray() == 1
+        del mask_ds, tmp_ds
 
         rs, re, cs, ce = row_min, row_max + 1, col_min, col_max + 1
         arr_win = arr_full[rs:re, cs:ce]
         areas_win = pixel_areas[rs:re, cs:ce]
         priority_selection_path = target.get("priority_selection_mask_path")
         if priority_selection_path:
-            if intervention == "auto":
-                selected_pixels = priority_selection_masks[priority_selection_path][
-                    rs:re, cs:ce
-                ] > 0
-            else:
-                expected_class = {
-                    "avoid": ARR_AVOID,
-                    "reduce": ARR_REDUCE,
-                    "reverse": ARR_REVERSE,
-                }[intervention]
-                selected_pixels = (
-                    priority_selection_masks[priority_selection_path][rs:re, cs:ce]
-                    == expected_class
-                )
-            mask_win &= selected_pixels
-        if selected_mask_path:
-            selected = mask_win
-            eligible_selected = (
-                selected > 0
-                if intervention == "auto"
-                else selected == expected_classes[intervention]
+            expected_class = intervention_class[intervention][0]
+            selected_pixels = (
+                priority_selection_masks[priority_selection_path][rs:re, cs:ce]
+                == expected_class
             )
-            mask_win = eligible_selected
-            mask_values = selected
-        else:
-            mask_values = None
+            mask_win &= selected_pixels
         if aoi_mask is not None:
             mask_win &= aoi_mask[rs:re, cs:ce]
 
         t_gains = 0.0
         t_avoided = 0.0
-        if selected_mask_path and intervention == "auto":
-            target_classes = [ARR_AVOID, ARR_REDUCE, ARR_REVERSE]
-        elif selected_mask_path:
-            target_classes = [expected_classes[intervention]]
-        else:
-            target_classes = intervention_class[intervention]
-        for cls in target_classes:
+        for cls in intervention_class[intervention]:
             band, _ = band_for[cls]
             eligible_win = mask_win & (arr_win == cls)
-            if mask_values is not None:
-                eligible_win &= mask_values == cls
             if not np.any(eligible_win):
                 continue
             band_win = band[rs:re, cs:ce]
@@ -1893,8 +1813,6 @@ def apply_scenario(
         )
         if progress_callback:
             progress_callback(70.0 * (t_idx + 1) / max(len(targets), 1))
-        if selected_mask_path:
-            del mask_ds, mask_band
 
     # Expected-area surfaces (km²) from the probability bands
     gain_area = np.where(rev_mask, pixel_areas * (p_reverse / 100.0), 0.0)

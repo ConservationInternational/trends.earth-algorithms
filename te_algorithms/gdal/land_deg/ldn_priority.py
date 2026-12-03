@@ -1020,9 +1020,9 @@ def select_priority_areas(
         if class_name not in ARR_CLASSES or not isinstance(setting, Mapping):
             raise ValueError(f"Invalid selection settings for {class_name!r}.")
         mode = str(setting.get("mode", "")).lower()
-        if mode in {"area", "top_area", "top-area"}:
+        if mode == "area":
             area = _finite_number(
-                setting.get("area_km2", setting.get("area")),
+                setting.get("area_km2"),
                 f"{class_name} target area",
             )
             if area < 0:

@@ -203,7 +203,7 @@ def _write_hotspot_sheet(
 
     for row, zone in enumerate(hotspot_zones, start=5):
         _dcell(sheet, row, 1, zone.get("priority_rank"))
-        _dcell(sheet, row, 2, zone.get("zone_id", zone.get("fid", "")))
+        _dcell(sheet, row, 2, zone["zone_id"])
         _dcell(sheet, row, 3, zone.get("total_pixels"))
         _dcell(sheet, row, 4, zone.get("deg_pixels"))
         _dcell(sheet, row, 5, round(zone.get("deg_area_km2", 0), 2), "#,##0.00")
