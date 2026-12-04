@@ -4,7 +4,7 @@ Implements the four MVP analysis steps:
   1. ``compute_arr_classification`` — Avoid / Reduce / Reverse (ARR) classification
   2. ``compute_hotspots``           — degradation hotspot prioritization
   3. ``compute_bau_rate``           — Business-As-Usual loss rate and projection
-  4. ``apply_scenario``            — rule-based scenario / target-setting balance sheet
+  4. ``apply_allocation_scenario``  — evaluate the optimized allocation
 
 Conceptual basis (all rules referenced in the function docstrings come from):
   Cowie et al. (2018) "Land in balance: The scientific conceptual framework for
@@ -49,6 +49,7 @@ gdal.UseExceptions()
 ARR_AVOID: int = 1  # Healthy land to protect
 ARR_REDUCE: int = 2  # At-risk land to manage with SLM
 ARR_REVERSE: int = 3  # Already-degraded land to restore/rehabilitate
+ARR_CLASSES = (ARR_AVOID, ARR_REDUCE, ARR_REVERSE)
 ARR_NODATA: int = int(config.NODATA_VALUE)  # -32768
 ARR_REASON_UNKNOWN_STATUS: int = 0
 ARR_REASON_DEGRADED: int = 1
@@ -64,7 +65,8 @@ ARR_REASON_OUTSIDE_AOI: int = 255
 # 7-class (expanded status matrix):
 #   1 = persistent degradation (degraded at baseline AND in reporting period)
 #   2 = recent degradation     (stable/improved at baseline, degraded in reporting)
-#   3 = baseline degradation   (degraded at baseline, stable in reporting — still degraded)
+#   3 = baseline degradation (degraded at baseline, stable in reporting —
+#       still degraded)
 #   4 = stability, 5-7 = improvement classes
 _STATUS_3CLASS_DEGRADED: set = {-1}
 _STATUS_7CLASS_DEGRADED: set = {1, 2, 3}
@@ -1542,36 +1544,38 @@ def _compute_bau_zones(
 
 
 # ---------------------------------------------------------------------------
-# 4. Scenario builder
+# 4. Optimized allocation evaluation
 # ---------------------------------------------------------------------------
 
 
-def _validate_effectiveness(value: Any, target_index: int) -> float:
+def _validate_effectiveness(value: Any, intervention_code: int) -> float:
     try:
         effectiveness = float(value)
     except (TypeError, ValueError) as error:
         raise ValueError(
-            f"Target {target_index} effectiveness must be a number in [0, 1]."
+            f"Intervention {intervention_code} effectiveness must be a "
+            "number in [0, 1]."
         ) from error
     if not math.isfinite(effectiveness) or not 0 <= effectiveness <= 1:
         raise ValueError(
-            f"Target {target_index} effectiveness must be finite and in [0, 1]."
+            f"Intervention {intervention_code} effectiveness must be finite "
+            "and in [0, 1]."
         )
     return effectiveness
 
 
-def _target_geometry_in_reference_crs(
-    target: Dict[str, Any], target_index: int, target_projection: str
+def _geometry_in_reference_crs(
+    region: Dict[str, Any], region_index: int, target_projection: str
 ) -> Optional[ogr.Geometry]:
-    wkt = target.get("wkt_geometry", "")
+    wkt = region.get("wkt_geometry", "")
     geometry = ogr.CreateGeometryFromWkt(wkt) if wkt else None
     if geometry is None or geometry.IsEmpty() or not geometry.IsValid():
         return None
-    geometry_crs = target.get("geometry_crs")
+    geometry_crs = region.get("geometry_crs")
     if geometry_crs:
         source_srs = osr.SpatialReference()
         if source_srs.SetFromUserInput(str(geometry_crs)) != 0:
-            raise ValueError(f"Target {target_index} has an invalid geometry CRS.")
+            raise ValueError(f"Region {region_index} has an invalid geometry CRS.")
         target_srs = osr.SpatialReference()
         if not target_projection or target_srs.ImportFromWkt(target_projection) != 0:
             raise ValueError("ARR raster has no valid CRS.")
@@ -1581,310 +1585,193 @@ def _target_geometry_in_reference_crs(
             transform = osr.CoordinateTransformation(source_srs, target_srs)
             if geometry.Transform(transform) != 0:
                 raise ValueError(
-                    f"Target {target_index} geometry could not be transformed."
+                    f"Region {region_index} geometry could not be transformed."
                 )
     return geometry
 
 
-def apply_scenario(
+def apply_allocation_scenario(
     arr_path: str,
-    arr_band_index: int = 1,
-    targets: Optional[List[Dict[str, Any]]] = None,
+    allocation_path: str,
+    interventions: List[Dict[str, Any]],
     output_path: Optional[str] = None,
+    arr_band_index: int = 1,
     land_type_path: Optional[str] = None,
     land_type_band_index: int = 1,
     land_type_labels: Optional[Dict[int, str]] = None,
     zones_path: Optional[str] = None,
-    zones_raster_path: Optional[str] = None,
-    zones_raster_labels: Optional[Dict[Any, str]] = None,
+    risk_path: Optional[str] = None,
     progress_callback=None,
     killed_callback=None,
     aoi=None,
+    optimization_report: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Dict[str, Any], str]:
-    """Apply planning targets to the ARR layer using an expected-value model.
-
-    Rather than flipping arbitrary pixels, each eligible pixel within a target
-    is assigned a *probability* of being successfully treated (equal to the
-    target's ``effectiveness``; overlapping targets take the maximum). The
-    spatial output is a 3-band probability raster:
-
-        Band 1: P(restoration effect)  — over Reverse (degraded) pixels
-        Band 2: P(reduction effect)    — over Reduce (at-risk) pixels
-        Band 3: P(avoidance effect)    — over Avoid (healthy) pixels
-
-    Expected areas are then accumulated per land type and per jurisdiction
-    (zone) for the balance sheet.
-
-    Intervention roles (Cowie et al. 2018, §3.4; GPG Addendum rule 4):
-      - *reverse*: restoration on degraded land → counterbalancing GAINS.
-      - *reduce* : SLM on at-risk land          → AVOIDED LOSSES (not gains).
-      - *avoid*  : protection of healthy land    → AVOIDED LOSSES (not gains).
-
-    Args:
-        arr_path: ARR raster from ``compute_arr_classification``.
-        arr_band_index: Band index.
-        targets: List of dicts with keys wkt_geometry, intervention, effectiveness.
-        output_path: Output probability raster path.
-        land_type_path: Optional raster whose values define land types (e.g. the
-            baseline land cover proxy, per GPG). Aligned to the ARR grid.
-        land_type_band_index: Band index in the land-type raster.
-        land_type_labels: Optional {code: name} mapping for land-type reporting.
-        zones_path: Optional vector layer defining jurisdictions for per-zone stats.
-        progress_callback: Optional callable(pct: float).
-        killed_callback: Optional callable() → bool.
-
-    Returns:
-        (summary_dict, output_raster_path). summary_dict includes the national
-        totals plus ``by_land_type`` and ``by_jurisdiction`` lists.
-
-    Phase 1 note: avoided losses are reported as an *upper bound*
-    (expected treated area of at-risk/healthy land); weighting by BAU
-    degradation risk is a Phase 2 enhancement.
-    """
-    if targets is None:
-        targets = []
+    """Apply a solved allocation and summarize its expected scenario effects."""
     if output_path is None:
         output_path = tempfile.NamedTemporaryFile(
             suffix="_ldn_scenario.tif", delete=False
         ).name
-
     arr_ds, arr_band = _open_band(arr_path, arr_band_index)
-    xsize = arr_ds.RasterXSize
-    ysize = arr_ds.RasterYSize
-    gt = arr_ds.GetGeoTransform()
-    proj = arr_ds.GetProjection()
+    class_ds, class_band = _aligned_band(allocation_path, 1, arr_ds)
+    intervention_ds, intervention_band = _aligned_band(allocation_path, 2, arr_ds)
+    arr_values = arr_band.ReadAsArray().astype(np.int32)
+    allocated_classes = class_band.ReadAsArray().astype(np.int32)
+    allocated_interventions = intervention_band.ReadAsArray().astype(np.int32)
+    xsize, ysize = arr_ds.RasterXSize, arr_ds.RasterYSize
+    gt, proj = arr_ds.GetGeoTransform(), arr_ds.GetProjection()
     if gt[2] != 0 or gt[4] != 0 or gt[1] <= 0 or gt[5] >= 0:
         raise ValueError("ARR raster must use a north-up grid.")
-    nd = arr_band.GetNoDataValue()
-    if nd is None:
-        nd = float(ARR_NODATA)
-    nd = int(nd)
-
-    arr_full = arr_band.ReadAsArray().astype(np.int16)
-    pixel_areas = _compute_pixel_areas_km2(gt, 0, ysize, xsize, proj)
+    arr_nd = arr_band.GetNoDataValue()
+    if arr_nd is None:
+        arr_nd = ARR_NODATA
+    valid = (arr_values != int(arr_nd)) & np.isin(arr_values, ARR_CLASSES)
     aoi_geometries = _prepare_aoi_geometries(None, proj, aoi=aoi)
-
-    valid = arr_full != nd
     aoi_mask = _rasterize_aoi_block(aoi_geometries, gt, proj, 0, 0, xsize, ysize)
     if aoi_mask is not None:
         valid &= aoi_mask
-    rev_mask = valid & (arr_full == ARR_REVERSE)
-    red_mask = valid & (arr_full == ARR_REDUCE)
-    avo_mask = valid & (arr_full == ARR_AVOID)
+    if np.any((allocated_classes > 0) & (~valid | (allocated_classes != arr_values))):
+        raise ValueError("Allocation ARR classes do not match the ARR input.")
+    if np.any((allocated_classes == 0) != (allocated_interventions == 0)):
+        raise ValueError("Allocation class and intervention bands disagree.")
 
-    # Probability surfaces (int percent 0-100), nodata outside the relevant class
-    p_reverse = np.full((ysize, xsize), ARR_NODATA, dtype=np.int16)
-    p_reduce = np.full((ysize, xsize), ARR_NODATA, dtype=np.int16)
-    p_avoid = np.full((ysize, xsize), ARR_NODATA, dtype=np.int16)
-    p_reverse[rev_mask] = 0
-    p_reduce[red_mask] = 0
-    p_avoid[avo_mask] = 0
+    intervention_rows = []
+    for code, intervention in enumerate(interventions, start=1):
+        effectiveness = _validate_effectiveness(intervention.get("effectiveness"), code)
+        intervention_rows.append(
+            {
+                **intervention,
+                "code": code,
+                "effectiveness": effectiveness,
+                "arr_classes": [int(v) for v in intervention.get("arr_classes", ())],
+            }
+        )
+    valid_codes = {row["code"] for row in intervention_rows}
+    if (
+        not set(np.unique(allocated_interventions[allocated_interventions > 0]))
+        <= valid_codes
+    ):
+        raise ValueError("Allocation refers to an unknown intervention ID.")
 
-    band_for = {
-        ARR_REVERSE: (p_reverse, rev_mask),
-        ARR_REDUCE: (p_reduce, red_mask),
-        ARR_AVOID: (p_avoid, avo_mask),
-    }
-    intervention_class = {
-        "reverse": [ARR_REVERSE],
-        "reduce": [ARR_REDUCE],
-        "avoid": [ARR_AVOID],
-    }
-    priority_selection_masks = {}
-    for path in {
-        target.get("priority_selection_mask_path")
-        for target in targets
-        if target.get("priority_selection_mask_path")
-    }:
-        mask_ds, mask_band = _aligned_band(path, 1, arr_ds)
-        values = mask_band.ReadAsArray()
-        mask_nd = mask_band.GetNoDataValue()
-        if mask_nd is None:
-            mask_nd = ARR_NODATA
-        valid_values = set(int(value) for value in np.unique(values))
-        if not valid_values <= {int(mask_nd), 0, ARR_AVOID, ARR_REDUCE, ARR_REVERSE}:
-            raise ValueError(
-                "Priority selection mask contains values outside 0, 1, 2, 3."
-            )
-        priority_selection_masks[path] = values
-        mask_ds = None
-
-    per_target_stats = []
-    skipped_targets = []
-    mem_drv = gdal.GetDriverByName("MEM")
-
-    for t_idx, target in enumerate(targets):
+    probabilities = {}
+    for arr_class in ARR_CLASSES:
+        band = np.full((ysize, xsize), ARR_NODATA, dtype=np.int16)
+        band[valid & (arr_values == arr_class)] = 0
+        probabilities[arr_class] = band
+    per_intervention = []
+    for row in intervention_rows:
         if killed_callback and killed_callback():
             raise RuntimeError("Scenario calculation cancelled.")
-        intervention = str(target.get("intervention", "")).lower()
-        if intervention not in intervention_class:
+        selected = allocated_interventions == row["code"]
+        if np.any(selected & ~np.isin(arr_values, row["arr_classes"])):
             raise ValueError(
-                f"Target {t_idx} has unknown intervention '{intervention}'."
+                f"Intervention {row['id']!r} is allocated to an ineligible ARR class."
             )
-        effectiveness = _validate_effectiveness(target.get("effectiveness"), t_idx)
-        pct = int(round(effectiveness * 100))
-
-        geom = _target_geometry_in_reference_crs(target, t_idx, proj)
-        if geom is None:
-            skipped_targets.append(
-                {"target_index": t_idx, "reason": "invalid or empty geometry"}
-            )
-            logger.warning("Target %d: invalid or empty geometry, skipping", t_idx)
-            continue
-
-        env = geom.GetEnvelope()
-        col_min = max(0, int((env[0] - gt[0]) / gt[1]))
-        col_max = min(xsize - 1, int(math.ceil((env[1] - gt[0]) / gt[1])))
-        row_min = max(0, int((env[3] - gt[3]) / gt[5]))
-        row_max = min(ysize - 1, int(math.ceil((env[2] - gt[3]) / gt[5])))
-        if col_max < col_min or row_max < row_min:
-            skipped_targets.append(
-                {"target_index": t_idx, "reason": "outside ARR raster"}
-            )
-            continue
-        win_w = col_max - col_min + 1
-        win_h = row_max - row_min + 1
-
-        mask_ds = mem_drv.Create("", win_w, win_h, 1, gdal.GDT_Byte)
-        win_gt = (
-            gt[0] + col_min * gt[1],
-            gt[1],
-            0.0,
-            gt[3] + row_min * gt[5],
-            0.0,
-            gt[5],
-        )
-        mask_ds.SetGeoTransform(win_gt)
-        mask_ds.SetProjection(proj)
-        mask_ds.GetRasterBand(1).Fill(0)
-        tmp_ds = ogr.GetDriverByName("Memory").CreateDataSource("tmp")
-        srs = osr.SpatialReference()
-        srs.ImportFromWkt(proj)
-        tmp_lyr = tmp_ds.CreateLayer("tmp", srs=srs, geom_type=ogr.wkbUnknown)
-        tmp_feat = ogr.Feature(tmp_lyr.GetLayerDefn())
-        tmp_feat.SetGeometry(geom)
-        tmp_lyr.CreateFeature(tmp_feat)
-        if gdal.RasterizeLayer(mask_ds, [1], tmp_lyr, burn_values=[1]) != 0:
-            raise RuntimeError(f"Could not rasterize target {t_idx}.")
-        mask_win = mask_ds.GetRasterBand(1).ReadAsArray() == 1
-        del mask_ds, tmp_ds
-
-        rs, re, cs, ce = row_min, row_max + 1, col_min, col_max + 1
-        arr_win = arr_full[rs:re, cs:ce]
-        areas_win = pixel_areas[rs:re, cs:ce]
-        priority_selection_path = target.get("priority_selection_mask_path")
-        if priority_selection_path:
-            expected_class = intervention_class[intervention][0]
-            selected_pixels = (
-                priority_selection_masks[priority_selection_path][rs:re, cs:ce]
-                == expected_class
-            )
-            mask_win &= selected_pixels
-        if aoi_mask is not None:
-            mask_win &= aoi_mask[rs:re, cs:ce]
-
-        t_gains = 0.0
-        t_avoided = 0.0
-        for cls in intervention_class[intervention]:
-            band, _ = band_for[cls]
-            eligible_win = mask_win & (arr_win == cls)
-            if not np.any(eligible_win):
-                continue
-            band_win = band[rs:re, cs:ce]
-            # Assign probability (max on overlap)
-            band_win[eligible_win] = np.maximum(band_win[eligible_win], pct)
-            treated_area = float(np.sum(areas_win[eligible_win]) * effectiveness)
-            if cls == ARR_REVERSE:
-                t_gains += treated_area
-            else:
-                t_avoided += treated_area
-
-        per_target_stats.append(
+        probability = int(round(100.0 * row["effectiveness"]))
+        for arr_class in row["arr_classes"]:
+            probabilities[arr_class][selected & (arr_values == arr_class)] = probability
+        per_intervention.append(
             {
-                "target_index": t_idx,
-                "intervention": intervention,
-                "effectiveness": effectiveness,
-                "area_treated_km2": float(
-                    np.sum(areas_win[mask_win & (arr_win != nd) & valid[rs:re, cs:ce]])
-                ),
-                "gains_km2": t_gains,
-                "avoided_losses_km2": t_avoided,
+                "intervention_id": row["id"],
+                "name": row.get("name", row["id"]),
+                "pixels": int(np.count_nonzero(selected)),
+                "effectiveness": row["effectiveness"],
             }
         )
         if progress_callback:
-            progress_callback(70.0 * (t_idx + 1) / max(len(targets), 1))
+            progress_callback(
+                20.0 * len(per_intervention) / max(len(intervention_rows), 1)
+            )
 
-    # Expected-area surfaces (km²) from the probability bands
-    gain_area = np.where(rev_mask, pixel_areas * (p_reverse / 100.0), 0.0)
-    avoid_reduce_area = np.where(red_mask, pixel_areas * (p_reduce / 100.0), 0.0)
-    avoid_avoid_area = np.where(avo_mask, pixel_areas * (p_avoid / 100.0), 0.0)
+    pixel_areas = _compute_pixel_areas_km2(gt, 0, ysize, xsize, proj)
+    reverse_area = np.where(
+        valid & (arr_values == ARR_REVERSE),
+        pixel_areas * probabilities[ARR_REVERSE] / 100.0,
+        0.0,
+    )
+    reduce_area = np.where(
+        valid & (arr_values == ARR_REDUCE),
+        pixel_areas * probabilities[ARR_REDUCE] / 100.0,
+        0.0,
+    )
+    avoid_area = np.where(
+        valid & (arr_values == ARR_AVOID),
+        pixel_areas * probabilities[ARR_AVOID] / 100.0,
+        0.0,
+    )
+    risk_weighted_avoided = None
+    if risk_path:
+        risk_ds, risk_band = _aligned_band(risk_path, 1, arr_ds)
+        risk = risk_band.ReadAsArray().astype(np.float64)
+        risk_nodata = risk_band.GetNoDataValue()
+        risk_valid = np.isfinite(risk) & (risk >= 0) & (risk <= 1)
+        if risk_nodata is not None:
+            risk_valid &= risk != risk_nodata
+        risk_weighted_avoided = float(
+            np.sum((reduce_area + avoid_area)[risk_valid] * risk[risk_valid])
+        )
+        del risk_ds
 
-    # National totals (overlap-safe: computed from the probability surfaces)
-    gains_km2_reverse = float(np.sum(gain_area))
-    avoided_losses_km2_reduce = float(np.sum(avoid_reduce_area))
-    avoided_losses_km2_avoid = float(np.sum(avoid_avoid_area))
-
-    # Land-type grid
     if land_type_path:
-        lt_full = zones.align_raster_to_ref(
-            land_type_path, land_type_band_index, gt, proj, xsize, ysize
+        land_types = zones.align_raster_to_ref(
+            land_type_path,
+            land_type_band_index,
+            gt,
+            proj,
+            xsize,
+            ysize,
         )
     else:
-        lt_full = np.ones((ysize, xsize), dtype=np.int16)
-    labels = land_type_labels or {}
-
-    def _group_stats(group_arr, id_to_name, is_land_type):
-        out = []
-        codes = np.unique(group_arr[valid])
-        for code in codes:
-            code = int(code)
-            if is_land_type and code == int(ARR_NODATA):
-                continue
-            if (not is_land_type) and code == 0:
-                continue
-            gmask = valid & (group_arr == code)
-            g = float(np.sum(gain_area[gmask]))
-            ar = float(np.sum(avoid_reduce_area[gmask]))
-            aa = float(np.sum(avoid_avoid_area[gmask]))
-            if is_land_type:
-                name = labels.get(code, f"Land type {code}")
-            else:
-                name = id_to_name.get(code, str(code))
-            out.append(
-                {
-                    "name": name,
-                    "code": code,
-                    "scenario_effects_are_observed": False,
-                    "gains_km2": g,
-                    "avoided_losses_reduce_km2": ar,
-                    "avoided_losses_avoid_km2": aa,
-                    "total_gains_km2": g,
-                    "total_avoided_losses_km2": ar + aa,
-                    "avoided_losses_are_upper_bound": True,
-                }
-            )
-        out.sort(key=lambda r: r["total_gains_km2"], reverse=True)
-        return out
-
-    by_land_type = _group_stats(lt_full, {}, True)
-
+        land_types = np.ones((ysize, xsize), dtype=np.int16)
+    land_labels = land_type_labels or {}
+    by_land_type = []
+    for code in np.unique(land_types[valid]):
+        mask = valid & (land_types == code)
+        by_land_type.append(
+            {
+                "code": int(code),
+                "name": land_labels.get(int(code), f"Land type {int(code)}"),
+                "gains_km2": float(np.sum(reverse_area[mask])),
+                "avoided_losses_reduce_km2": float(np.sum(reduce_area[mask])),
+                "avoided_losses_avoid_km2": float(np.sum(avoid_area[mask])),
+            }
+        )
     by_jurisdiction = []
     zone_ids, id_to_name = zones.resolve_zone_ids(
-        gt,
-        proj,
-        xsize,
-        ysize,
-        zones_path=zones_path,
-        zones_raster_path=zones_raster_path,
-        zones_raster_labels=zones_raster_labels,
+        gt, proj, xsize, ysize, zones_path=zones_path
     )
     if zone_ids is not None:
-        by_jurisdiction = _group_stats(zone_ids, id_to_name, False)
-
-    if progress_callback:
-        progress_callback(90.0)
-
-    # Write the 3-band probability raster
+        for code in np.unique(zone_ids[valid]):
+            if int(code) == 0:
+                continue
+            mask = valid & (zone_ids == code)
+            by_jurisdiction.append(
+                {
+                    "code": int(code),
+                    "name": id_to_name.get(int(code), str(code)),
+                    "gains_km2": float(np.sum(reverse_area[mask])),
+                    "avoided_losses_reduce_km2": float(np.sum(reduce_area[mask])),
+                    "avoided_losses_avoid_km2": float(np.sum(avoid_area[mask])),
+                }
+            )
+    summary = {
+        "gains_km2_reverse": float(np.sum(reverse_area)),
+        "avoided_losses_km2_reduce": float(np.sum(reduce_area)),
+        "avoided_losses_km2_avoid": float(np.sum(avoid_area)),
+        "risk_weighted_avoided_losses_km2": risk_weighted_avoided,
+        "total_gains_km2": float(np.sum(reverse_area)),
+        "total_avoided_losses_km2": float(np.sum(reduce_area) + np.sum(avoid_area)),
+        "by_intervention": per_intervention,
+        "by_goal": (optimization_report or {}).get("allocation", {}).get("goals", []),
+        "by_land_type": by_land_type,
+        "by_jurisdiction": by_jurisdiction,
+        "scenario_effects_are_observed": False,
+        "avoided_losses_are_upper_bound": risk_weighted_avoided is None,
+        "net_balance_note": (
+            "Reverse produces expected gains. Avoid and Reduce produce avoided-loss "
+            "upper bounds; the separately reported risk-weighted quantity uses the "
+            "provided bounded risk raster."
+        ),
+    }
     driver = gdal.GetDriverByName("GTiff")
     out_ds = driver.Create(
         output_path,
@@ -1894,57 +1781,28 @@ def apply_scenario(
         gdal.GDT_Int16,
         options=["COMPRESS=LZW", "TILED=YES", "BIGTIFF=IF_SAFER"],
     )
+    if out_ds is None:
+        raise RuntimeError(f"Could not create scenario raster: {output_path}")
     out_ds.SetGeoTransform(gt)
     out_ds.SetProjection(proj)
-    for i, band_arr in enumerate((p_reverse, p_reduce, p_avoid), start=1):
-        b = out_ds.GetRasterBand(i)
-        b.SetNoDataValue(ARR_NODATA)
-        b.WriteArray(band_arr)
-        b.FlushCache()
+    for index, arr_class in enumerate((ARR_REVERSE, ARR_REDUCE, ARR_AVOID), start=1):
+        band = out_ds.GetRasterBand(index)
+        band.SetNoDataValue(ARR_NODATA)
+        band.SetDescription(
+            "LDN Planning - Scenario P("
+            + {
+                ARR_AVOID: "avoidance",
+                ARR_REDUCE: "reduction",
+                ARR_REVERSE: "restoration",
+            }[arr_class]
+            + ")"
+        )
+        band.WriteArray(probabilities[arr_class])
     out_ds.FlushCache()
-    del out_ds, arr_ds, arr_band
-
-    total_gains = gains_km2_reverse
-    total_avoided_losses = avoided_losses_km2_reduce + avoided_losses_km2_avoid
-
-    summary = {
-        "gains_km2_reverse": gains_km2_reverse,
-        "avoided_losses_km2_reduce": avoided_losses_km2_reduce,
-        "avoided_losses_km2_avoid": avoided_losses_km2_avoid,
-        "total_gains_km2": total_gains,
-        "total_avoided_losses_km2": total_avoided_losses,
-        "net_balance_note": (
-            "Expected-value planning model. Gains (from Reverse targets) are the "
-            "only counterbalancing gains; Avoid/Reduce yield avoided losses "
-            "(upper bound in this phase) — Cowie et al. 2018, rule 4. "
-            "Per-pixel probabilities are in the output raster bands."
-        ),
-        "per_target": per_target_stats,
-        "skipped_targets": skipped_targets,
-        "by_land_type": by_land_type,
-        "by_jurisdiction": by_jurisdiction,
-        "net_balance_interpretation": (
-            "National scenario totals are aggregate projected effects, not a "
-            "like-for-like LDN determination. Treat avoided-loss estimates as "
-            "upper bounds; review projected effects by land type separately."
-        ),
-        "scenario_effects_are_observed": False,
-        "avoided_losses_are_upper_bound": True,
-    }
-    logger.info(
-        "Scenario: gains=%.1f km² (Reverse), avoided_losses=%.1f km² "
-        "(Reduce=%.1f + Avoid=%.1f); %d land types, %d jurisdictions",
-        total_gains,
-        total_avoided_losses,
-        avoided_losses_km2_reduce,
-        avoided_losses_km2_avoid,
-        len(by_land_type),
-        len(by_jurisdiction),
-    )
-
+    out_ds = None
+    del arr_ds, class_ds, intervention_ds
     if progress_callback:
         progress_callback(100.0)
-
     return summary, output_path
 
 
@@ -1971,8 +1829,8 @@ def _single_geojson_checksum(path, checksums):
     return checksum.lower()
 
 
-def compare_scenarios(params, projection):
-    """Compare a projection with a saved scenario using recorded input provenance."""
+def compare_plans(params, projection):
+    """Compare a plan projection with a saved plan using input provenance."""
     previous = params.get("comparison")
     if not previous:
         return None
@@ -2079,7 +1937,10 @@ def compare_scenarios(params, projection):
         "previous_job_id": previous["job_id"],
         "previous_task_name": previous["task_name"],
         "metrics": rows,
-        "note": "Planning estimates with upper-bound avoided losses, not observed neutrality.",
+        "note": (
+            "Planning estimates with upper-bound avoided losses, not observed "
+            "neutrality."
+        ),
     }
 
 

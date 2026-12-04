@@ -23,6 +23,7 @@ dependencies = [
     "marshmallow>=3.26.2",
     "marshmallow-dataclass>=8.7.1",
     "defusedxml>=0.7.1",
+    "scipy>=1.11",
     "te_schemas @ git+https://github.com/ConservationInternational/trends.earth-schemas.git@master",
 ]
 
@@ -39,11 +40,12 @@ Repository = "https://github.com/ConservationInternational/trends.earth-algorith
 
 [project.optional-dependencies]
 api = ["boto3>=1.16", "GDAL>=3.0.0"]
+highs = ["highspy"]
 gee = ["earthengine-api==1.7.15"]
 gdal = ["GDAL>=3.0.0", "numpy>=1.17.0"]
 numba = ["numba>=0.54.1"]
 dev = ["check-manifest"]
-test = ["coverage", "pytest"]
+test = ["coverage", "pytest", "scipy>=1.11"]
 docs = ["sphinx", "sphinx_rtd_theme"]
 
 [tool.setuptools]

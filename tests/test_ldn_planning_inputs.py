@@ -9,8 +9,7 @@ import pytest
 from openpyxl import load_workbook
 
 pytest.importorskip("osgeo.gdal")
-pytest.importorskip("osgeo.ogr")
-from osgeo import gdal, ogr, osr
+from osgeo import gdal
 
 from te_algorithms.common.checksum import file_checksum
 from te_algorithms.gdal import util
@@ -19,23 +18,6 @@ from te_algorithms.gdal.land_deg import (
     ldn_planning_inputs as inputs,
     ldn_planning_report as report,
 )
-
-
-def test_effectiveness_and_polygon_validation():
-    assert inputs.target_effectiveness(0) == 0
-    assert inputs.target_effectiveness(80, "percent") == 0.8
-    for value in (float("nan"), float("inf"), -0.1, 80, True):
-        with pytest.raises(ValueError):
-            inputs.target_effectiveness(value)
-    target = inputs.polygon_target(
-        "POLYGON ((0 0, 1 0, 1 1, 0 0))", "reverse", 0, "EPSG:4326"
-    )
-    assert target["effectiveness"] == 0
-    assert "WGS 84" in target["geometry_crs"]
-    with pytest.raises(ValueError):
-        inputs.polygon_target("POINT (0 0)", "avoid", 0.5, "EPSG:4326")
-    with pytest.raises(ValueError):
-        inputs.polygon_target(target["wkt_geometry"], "avoid", 0.5, "")
 
 
 def test_checksums_include_vrt_sources_and_geojson(tmp_path):
@@ -60,52 +42,7 @@ def test_checksums_include_vrt_sources_and_geojson(tmp_path):
     assert inputs.area_checksum(geometry) == expected
 
 
-def _target_file(path, epsg, with_feature=False):
-    dataset = ogr.GetDriverByName("GPKG").CreateDataSource(str(path))
-    srs = osr.SpatialReference()
-    srs.ImportFromEPSG(epsg)
-    layer = dataset.CreateLayer("targets", srs, ogr.wkbPolygon)
-    layer.CreateField(ogr.FieldDefn("intervention", ogr.OFTString))
-    layer.CreateField(ogr.FieldDefn("effectiveness", ogr.OFTReal))
-    if with_feature:
-        feature = ogr.Feature(layer.GetLayerDefn())
-        feature.SetGeometry(
-            ogr.CreateGeometryFromWkt("POLYGON ((0 0, 111319 0, 111319 111325, 0 0))")
-        )
-        feature.SetField("intervention", " Reverse ")
-        feature.SetField("effectiveness", 80)
-        layer.CreateFeature(feature)
-    dataset = None
-
-
-def test_copy_targets_inspects_normalizes_and_reprojects(tmp_path):
-    source, destination = tmp_path / "source.gpkg", tmp_path / "dest.gpkg"
-    _target_file(source, 3857, True)
-    _target_file(destination, 4326)
-    gdal.UseExceptions()
-    info = util.inspect_source(str(source))
-    assert info["vector"]["layers"][0]["feature_count"] == 1
-    assert inputs.inspect_targets_file(str(source))["effectiveness_range"] == (80, 80)
-    inputs.copy_planning_targets(
-        source,
-        destination,
-        {
-            "intervention_field": "intervention",
-            "effectiveness_field": "effectiveness",
-            "effectiveness_units": "percent",
-        },
-    )
-    dataset = ogr.Open(str(destination))
-    feature = dataset.GetLayer(0).GetNextFeature()
-    assert feature.GetField("intervention") == "reverse"
-    assert feature.GetField("effectiveness") == pytest.approx(0.8)
-    envelope = feature.GetGeometryRef().GetEnvelope()
-    assert envelope == pytest.approx((0, 1, 0, 1), abs=0.001)
-    with pytest.raises(ValueError, match="Cannot open spatial input"):
-        util.inspect_source(str(tmp_path / "missing.gpkg"))
-
-
-def test_scenario_comparison_requires_matching_provenance():
+def test_saved_plan_comparison_requires_matching_provenance():
     projection = dict(
         scenario_gains_km2=3,
         scenario_avoided_losses_km2=2,
@@ -124,7 +61,7 @@ def test_scenario_comparison_requires_matching_provenance():
             "parameters": old,
         },
     )
-    comparison = ldn_planning.compare_scenarios(params, projection)
+    comparison = ldn_planning.compare_plans(params, projection)
     assert all(row["difference"] == 1 for row in comparison["metrics"])
     for key, value in (
         ("arr_layer_path", "other"),
@@ -134,10 +71,10 @@ def test_scenario_comparison_requires_matching_provenance():
         ("input_checksums", {"arr.tif": "changed"}),
     ):
         with pytest.raises(ValueError, match=key):
-            ldn_planning.compare_scenarios(dict(params, **{key: value}), projection)
+            ldn_planning.compare_plans(dict(params, **{key: value}), projection)
 
 
-def test_scenario_comparison_uses_geojson_jurisdiction_checksums(tmp_path):
+def test_saved_plan_comparison_uses_geojson_jurisdiction_checksums(tmp_path):
     boundary = {
         "type": "FeatureCollection",
         "features": [
@@ -190,9 +127,7 @@ def test_scenario_comparison_uses_geojson_jurisdiction_checksums(tmp_path):
     }
     original = copy.deepcopy(params)
     old_path.unlink()
-    assert (
-        ldn_planning.compare_scenarios(params, projection)["previous_job_id"] == "old"
-    )
+    assert ldn_planning.compare_plans(params, projection)["previous_job_id"] == "old"
     assert params == original
 
     boundary["features"][0]["properties"]["shapeName"] = "Changed"
@@ -200,7 +135,7 @@ def test_scenario_comparison_uses_geojson_jurisdiction_checksums(tmp_path):
     changed = copy.deepcopy(params)
     changed["input_checksums"]["jurisdictions_path"] = util.dataset_checksums(new_path)
     with pytest.raises(ValueError, match="jurisdiction boundary checksums"):
-        ldn_planning.compare_scenarios(changed, projection)
+        ldn_planning.compare_plans(changed, projection)
 
     for invalid_checksums in (
         {},
@@ -211,12 +146,12 @@ def test_scenario_comparison_uses_geojson_jurisdiction_checksums(tmp_path):
         unverified = copy.deepcopy(params)
         unverified["input_checksums"]["jurisdictions_path"] = invalid_checksums
         with pytest.raises(ValueError):
-            ldn_planning.compare_scenarios(unverified, projection)
+            ldn_planning.compare_plans(unverified, projection)
 
     multifile = copy.deepcopy(params)
     multifile["input_checksums"]["jurisdictions_path"]["other-file"] = "a" * 64
     with pytest.raises(ValueError, match="jurisdictions_path"):
-        ldn_planning.compare_scenarios(multifile, projection)
+        ldn_planning.compare_plans(multifile, projection)
 
     geopackage = copy.deepcopy(params)
     geopackage["jurisdictions_path"] = str(tmp_path / "new.gpkg")
@@ -229,7 +164,7 @@ def test_scenario_comparison_uses_geojson_jurisdiction_checksums(tmp_path):
         old_geopackage["jurisdictions_path"]: "a" * 64
     }
     with pytest.raises(ValueError, match="jurisdictions_path"):
-        ldn_planning.compare_scenarios(geopackage, projection)
+        ldn_planning.compare_plans(geopackage, projection)
 
     same_shapefile = copy.deepcopy(params)
     shapefile = str(tmp_path / "districts.shp")
@@ -242,24 +177,24 @@ def test_scenario_comparison_uses_geojson_jurisdiction_checksums(tmp_path):
     old_shapefile = same_shapefile["comparison"]["parameters"]
     old_shapefile["jurisdictions_path"] = shapefile
     old_shapefile["input_checksums"]["jurisdictions_path"] = shapefile_checksums.copy()
-    assert ldn_planning.compare_scenarios(same_shapefile, projection)
+    assert ldn_planning.compare_plans(same_shapefile, projection)
     same_shapefile["input_checksums"]["jurisdictions_path"][
         str(tmp_path / "districts.dbf")
     ] = "c" * 64
     with pytest.raises(ValueError, match="jurisdiction boundary checksums"):
-        ldn_planning.compare_scenarios(same_shapefile, projection)
+        ldn_planning.compare_plans(same_shapefile, projection)
 
     changed_arr = copy.deepcopy(params)
     changed_arr["input_checksums"]["arr_layer_path"]["arr.tif"] = "changed"
     with pytest.raises(ValueError, match="input_checksums"):
-        ldn_planning.compare_scenarios(changed_arr, projection)
+        ldn_planning.compare_plans(changed_arr, projection)
 
     missing = copy.deepcopy(params)
     missing["comparison"]["parameters"]["jurisdictions_path"] = str(new_path)
     missing["comparison"]["parameters"]["input_checksums"].pop("jurisdictions_path")
     missing["input_checksums"].pop("jurisdictions_path")
     with pytest.raises(ValueError, match="checksum"):
-        ldn_planning.compare_scenarios(missing, projection)
+        ldn_planning.compare_plans(missing, projection)
 
 
 def test_reports_preserve_shapes_and_escape_formulas(tmp_path):
@@ -278,16 +213,15 @@ def test_reports_preserve_shapes_and_escape_formulas(tmp_path):
         "note": "Planning estimates",
     }
     report.save_ldn_planning_excel(
-        tmp_path / "scenario.xlsx", scenario_comparison=comparison
+        tmp_path / "plan.xlsx", saved_plan_comparison=comparison
     )
-    workbook = load_workbook(tmp_path / "scenario.xlsx")
-    assert workbook.sheetnames == ["Scenario comparison"]
+    workbook = load_workbook(tmp_path / "plan.xlsx")
+    assert workbook.sheetnames == ["Saved plan comparison"]
     assert list(workbook.active.values)[1] == ("gain", 1, 3, 2)
     extra = {
-        "target_provenance": [],
         "input_checksums": {},
         "aoi_checksum": "abc",
-        "scenario_comparison": comparison,
+        "saved_plan_comparison": comparison,
     }
     result = report.save_ldn_planning_json(tmp_path / "scenario.json", extra_data=extra)
     assert json.loads((tmp_path / "scenario.json").read_text()) == result
@@ -300,6 +234,7 @@ def test_reports_preserve_shapes_and_escape_formulas(tmp_path):
         "bau",
         "scenario",
         "projection",
+        "optimization",
         *extra,
     }
     with pytest.raises(ValueError):

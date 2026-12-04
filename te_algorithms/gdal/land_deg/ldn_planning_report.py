@@ -277,7 +277,8 @@ def _write_bau_sheet(sheet, bau_summary: Dict[str, Any]) -> None:
         column=1,
         value=(
             "LDN frame of reference: the target equals the baseline (no net loss). "
-            "Neutrality is the minimum objective; more ambitious targets (net gain) are encouraged."
+            "Neutrality is the minimum objective; more ambitious targets "
+            "(net gain) are encouraged."
         ),
     ).alignment = Alignment(wrap_text=True)
     sheet.column_dimensions["A"].width = 45
@@ -354,33 +355,8 @@ def _write_scenario_sheet(sheet, scenario_summary: Dict[str, Any]) -> None:
         row=1, column=1, value="LDN Planning — Scenario Balance Sheet"
     ).font = Font(bold=True, size=14)
 
-    # Per-target table
-    per_target = scenario_summary.get("per_target", [])
-    if per_target:
-        headers = [
-            "Target #",
-            "Intervention",
-            "Effectiveness",
-            "Area Treated (km²)",
-            "Gains (km²)",
-            "Avoided Losses (km²)",
-        ]
-        for col, h in enumerate(headers, 1):
-            _hcell(sheet, 4, col, h)
-        for r, t in enumerate(per_target, start=5):
-            _dcell(sheet, r, 1, t.get("target_index", r - 5) + 1)
-            _dcell(sheet, r, 2, t.get("intervention", "").capitalize())
-            _dcell(sheet, r, 3, round(t.get("effectiveness", 0) * 100, 1), "0.0")
-            _dcell(sheet, r, 4, round(t.get("area_treated_km2", 0), 2), "#,##0.00")
-            _dcell(sheet, r, 5, round(t.get("gains_km2", 0), 2), "#,##0.00")
-            _dcell(sheet, r, 6, round(t.get("avoided_losses_km2", 0), 2), "#,##0.00")
-
-        sum_row = 5 + len(per_target) + 1
-    else:
-        sum_row = 5
-
     # Totals
-    total_start = sum_row
+    total_start = 5
     totals = [
         (
             "Gains from Reverse (counterbalancing) (km²)",
@@ -594,8 +570,9 @@ def save_ldn_planning_excel(
     bau_summary: Optional[Dict[str, Any]] = None,
     scenario_summary: Optional[Dict[str, Any]] = None,
     projection_summary: Optional[Dict[str, Any]] = None,
-    scenario_comparison: Optional[Dict[str, Any]] = None,
+    saved_plan_comparison: Optional[Dict[str, Any]] = None,
     land_types_summary: Optional[Dict[str, Any]] = None,
+    optimization_summary: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Save LDN Planning results to an Excel workbook.
 
@@ -615,6 +592,29 @@ def save_ldn_planning_excel(
 
     if arr_summary is not None:
         _write_arr_sheet(_next_sheet("ARR Summary"), arr_summary)
+    if optimization_summary is not None:
+        ws = _next_sheet("LDN Plan")
+        ws.append(["Optimization status", optimization_summary.get("status")])
+        ws.append(["Objective", optimization_summary.get("objective")])
+        ws.append(["Solver", optimization_summary.get("solver")])
+        ws.append(["LP cost", optimization_summary.get("cost_lp")])
+        allocation = optimization_summary.get("allocation") or {}
+        ws.append(["Actual cost", allocation.get("actual_cost")])
+        ws.append(["Whole-pixel feasible", allocation.get("whole_pixel_feasible")])
+        ws.append([])
+        ws.append(
+            ["Goal", "Target (km²)", "Achieved (km²)", "Shortfall (km²)", "Satisfied"]
+        )
+        for row in allocation.get("goals", optimization_summary.get("goals_lp", [])):
+            ws.append(
+                [
+                    row.get("name", row.get("id")),
+                    row.get("target_km2"),
+                    row.get("achieved_km2"),
+                    row.get("shortfall_km2"),
+                    row.get("satisfied"),
+                ]
+            )
     if land_types_summary is not None:
         _write_land_types_sheet(_next_sheet("Land Types"), land_types_summary)
     if hotspot_zones is not None:
@@ -659,14 +659,14 @@ def save_ldn_planning_excel(
         _write_projection_summary_sheet(
             _next_sheet("BAU vs Scenario"), projection_summary
         )
-    if scenario_comparison is not None:
-        sheet = _next_sheet("Scenario comparison")
+    if saved_plan_comparison is not None:
+        sheet = _next_sheet("Saved plan comparison")
         sheet.append(["Metric", "Previous", "Current", "Difference"])
-        for row in scenario_comparison["metrics"]:
+        for row in saved_plan_comparison["metrics"]:
             sheet.append(
                 [row[key] for key in ("metric", "previous", "current", "difference")]
             )
-        sheet.append([scenario_comparison["note"]])
+        sheet.append([saved_plan_comparison["note"]])
 
     try:
         wb.save(str(output_path))
@@ -688,6 +688,7 @@ def save_ldn_planning_json(
     projection_summary: Optional[Dict[str, Any]] = None,
     extra_data: Optional[Dict[str, Any]] = None,
     land_types_summary: Optional[Dict[str, Any]] = None,
+    optimization_summary: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Save LDN Planning results to a JSON file and return the report dict."""
     report = {
@@ -699,6 +700,7 @@ def save_ldn_planning_json(
         "bau": bau_summary,
         "scenario": scenario_summary,
         "projection": projection_summary,
+        "optimization": optimization_summary,
     }
     if land_types_summary is not None:
         report["land_types"] = land_types_summary
