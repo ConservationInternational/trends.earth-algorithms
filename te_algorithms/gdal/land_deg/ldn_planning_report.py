@@ -159,7 +159,9 @@ def _write_land_types_sheet(sheet, summary: Dict[str, Any]) -> None:
     sheet.append(["Land types", summary.get("n_land_types", 0)])
     sheet.append(["Total area (km²)", summary.get("total_area_km2", 0.0)])
     sheet.append([])
-    sheet.append(["Land type", "Label", "Pixels", "Area (km²)", "Share of area"])
+    sheet.append(
+        ["Land type", "Label", "Pixels", "Area (km²)", "Share of area", "Class codes"]
+    )
     for cell in sheet[sheet.max_row]:
         cell.font = _bold
     for row in summary.get("land_types", []):
@@ -170,12 +172,14 @@ def _write_land_types_sheet(sheet, summary: Dict[str, Any]) -> None:
                 row["pixels"],
                 row["area_km2"],
                 row["fraction"],
+                " / ".join(str(value) for value in row.get("values", [])),
             ]
         )
+        sheet.cell(row=sheet.max_row, column=6).data_type = "s"
         sheet.cell(row=sheet.max_row, column=2).data_type = "s"
         sheet.cell(row=sheet.max_row, column=5).number_format = "0.0%"
     sheet.column_dimensions["A"].width = 18
-    sheet.column_dimensions["B"].width = 24
+    sheet.column_dimensions["B"].width = 40
 
 
 def _write_hotspot_sheet(

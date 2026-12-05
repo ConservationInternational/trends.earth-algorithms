@@ -10,8 +10,10 @@ Two things live here:
      the multi-raster "spatial unit" logic previously embedded in the LDN
      Counterbalancing tool. Each unique combination of input class values
      becomes one zone, remapped to a compact sequential id (1..K). A JSON
-     "key" sidecar records the mapping ``{id: {label, values}}`` so the zones
-     can be re-labelled and re-styled later without recomputation.
+     "key" sidecar records the mapping ``{id: {label, values, names}}`` so the
+     zones can be re-labelled and re-styled later without recomputation.
+     Class names come from an optional key file next to each input raster
+     (``<basename>.csv`` or ``<basename>.txt``; see ``parse_class_key``).
 
   2. Zone **resolution** helpers (``resolve_zone_ids``) that turn any supported
      zone source â€” a saved zones raster, an uploaded vector, or nothing â€” into
@@ -35,6 +37,7 @@ Memory safety
     reading at most ``ZONE_BLOCK_SIZE`` rows Ã— ``xsize`` columns at a time.
 """
 
+import csv
 import json
 import logging
 import math
@@ -386,6 +389,206 @@ def _approx_band_max(path: str, band_index: int) -> int:
     return max(int(max_val), 1)
 
 
+CLASS_KEY_EXTENSIONS = (".csv", ".txt")
+_KEY_DELIMITERS = ("\t", ",", ";", "|")
+_KEY_CODE_HEADERS = ("value", "code", "class_id", "classid", "id", "class", "pixel")
+_KEY_NAME_HEADERS = ("name", "label", "class_name", "classname", "description", "desc")
+
+
+def find_class_key_path(raster_path: str) -> Optional[str]:
+    """Return the ``.csv``/``.txt`` class key sharing the raster's basename.
+
+    The lookup is case-insensitive for the extension and the basename.  A
+    ``.csv`` key is preferred when both exist.
+    """
+    raster = Path(raster_path)
+    directory = raster.parent
+    if not directory.is_dir():
+        return None
+    stem = raster.stem.lower()
+    matches = {}
+    for candidate in directory.iterdir():
+        suffix = candidate.suffix.lower()
+        if (
+            candidate.is_file()
+            and suffix in CLASS_KEY_EXTENSIONS
+            and candidate.stem.lower() == stem
+            and candidate != raster
+        ):
+            matches.setdefault(suffix, str(candidate))
+    for suffix in CLASS_KEY_EXTENSIONS:
+        if suffix in matches:
+            return matches[suffix]
+    return None
+
+
+def _key_code(text: str) -> Optional[int]:
+    text = text.strip().strip("\"'")
+    try:
+        value = float(text)
+    except ValueError:
+        return None
+    if not math.isfinite(value) or not value.is_integer():
+        return None
+    return int(value)
+
+
+def _key_rows(lines: List[str], delimiter: Optional[str]) -> List[List[str]]:
+    if delimiter is None:
+        rows = []
+        for line in lines:
+            fields = line.split(None, 1)
+            rows.append([field.strip().strip("\"'") for field in fields])
+        return rows
+    return [
+        [field.strip() for field in row]
+        for row in csv.reader(lines, delimiter=delimiter, skipinitialspace=True)
+    ]
+
+
+def _header_column(header: List[str], candidates, exclude=None) -> Optional[int]:
+    lowered = [field.strip().lower().replace(" ", "_") for field in header]
+    for candidate in candidates:
+        if candidate in lowered and lowered.index(candidate) != exclude:
+            return lowered.index(candidate)
+    return None
+
+
+def _key_layout(rows: List[List[str]]):
+    """Return ``(header, data_rows, code_column, name_column, joins_rest)``.
+
+    ``joins_rest`` means the name is every field from ``name_column`` on
+    (unquoted QGIS colour-map labels may contain the delimiter).  Returns
+    ``None`` when ``rows`` do not form a key.
+    """
+    if not rows or not rows[0]:
+        return None
+    header = None
+    code_column = 0
+    first_code = _header_column(rows[0], _KEY_CODE_HEADERS)
+    if first_code is not None or _key_code(rows[0][0]) is None:
+        header = rows[0]
+        code_column = first_code or 0
+    data = rows[1:] if header else rows
+    if not data or any(
+        len(row) < 2 or code_column >= len(row) or _key_code(row[code_column]) is None
+        for row in data
+    ):
+        return None
+    name_column = None
+    joins_rest = False
+    if header:
+        name_column = _header_column(header, _KEY_NAME_HEADERS, exclude=code_column)
+        if name_column is None:
+            name_column = 1 if code_column == 0 else 0
+    # QGIS colour-map exports use "value,red,green,blue,alpha,label".
+    elif len(data[0]) >= 6 and all(
+        _key_code(field) is not None for field in data[0][:5]
+    ):
+        name_column = 5
+        joins_rest = True
+    else:
+        name_column = 1
+    return header, data, code_column, name_column, joins_rest
+
+
+def parse_class_key(key_path: str) -> Dict[int, str]:
+    """Parse a class key file mapping raster class codes to names.
+
+    Each data row holds an integer class code and a class name.  Fields may
+    be separated by tabs, commas, semicolons, pipes or whitespace (in which
+    case everything after the code is the name, so names may contain
+    spaces).  Quoted fields, a UTF-8 byte-order mark, ``#`` comments, a
+    header row (e.g. ``Value,Name``; header names can put the code in any
+    column) and QGIS colour-map exports (``value,red,green,blue,alpha,label``)
+    are supported.
+
+    Raises:
+        ValueError: if the file has no usable rows, a row cannot be parsed,
+            or a code is given two different names.
+    """
+    raw = Path(key_path).read_bytes()
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = raw.decode("latin-1")
+    lines = [
+        line
+        for line in text.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    # Skip leading metadata lines (e.g. QGIS "INTERPOLATION:DISCRETE").
+    while (
+        lines
+        and ":" in lines[0]
+        and not any(delimiter in lines[0] for delimiter in _KEY_DELIMITERS)
+    ):
+        lines.pop(0)
+
+    layout = None
+    for delimiter in (*_KEY_DELIMITERS, None):
+        layout = _key_layout(_key_rows(lines, delimiter))
+        if layout is not None:
+            break
+    if layout is None:
+        raise ValueError(
+            f"Could not read class key {key_path}. Each row must contain an "
+            "integer class code and a class name."
+        )
+
+    header, rows, code_column, name_column, joins_rest = layout
+    source_lines = lines[1:] if header else lines
+    names: Dict[int, str] = {}
+    for line_number, (row, source) in enumerate(
+        zip(rows, source_lines), start=2 if header else 1
+    ):
+        if name_column >= len(row) or not row[name_column].strip():
+            raise ValueError(
+                f"Class key {key_path} row {line_number} has no class name."
+            )
+        code = _key_code(row[code_column])
+        if joins_rest:
+            name = source.split(delimiter, name_column)[name_column].strip("\"' ")
+        else:
+            name = row[name_column].strip()
+        if names.get(code, name) != name:
+            raise ValueError(
+                f"Class key {key_path} gives class {code} two names: "
+                f"{names[code]!r} and {name!r}."
+            )
+        names[code] = name
+    return names
+
+
+def read_class_key(raster_path: str) -> Dict[int, str]:
+    """Read the class key next to ``raster_path``; ``{}`` if there is none."""
+    key_path = find_class_key_path(raster_path)
+    return parse_class_key(key_path) if key_path else {}
+
+
+def zone_unit(
+    values: List[int], class_names: Optional[List[Dict[int, str]]] = None
+) -> Dict[str, Any]:
+    """Describe one zone from its per-layer class codes.
+
+    Labels join class names with " / " when any layer has a key; otherwise
+    they keep the legacy ``"code_code"`` form.
+    """
+    class_names = [layer or {} for layer in (class_names or [{} for _ in values])]
+    names = [layer.get(int(value)) for layer, value in zip(class_names, values)]
+    if any(names):
+        label = " / ".join(
+            name if name else str(value) for name, value in zip(names, values)
+        )
+    else:
+        label = "_".join(str(value) for value in values)
+    return {
+        "label": label,
+        "values": [str(value) for value in values],
+        "names": names,
+    }
+
+
 def create_zones(
     raster_paths: List[str],
     output_path: str,
@@ -393,6 +596,7 @@ def create_zones(
     aoi_bounds: Optional[Tuple[float, float, float, float]] = None,
     progress_callback=None,
     killed_callback=None,
+    class_names: Optional[List[Optional[Dict[int, str]]]] = None,
 ) -> Tuple[str, Dict[int, str], List[str]]:
     """Combine categorical rasters into a reusable Int32 zones raster.
 
@@ -425,14 +629,27 @@ def create_zones(
             recommended for inputs larger than the study area.
         progress_callback: optional callable(pct: float).
         killed_callback: optional callable() -> bool.
+        class_names: optional ``{code: name}`` per raster.  When omitted,
+            each raster's class key (``<basename>.csv`` or ``.txt``) is read
+            if present; see :func:`parse_class_key`.
 
     Returns:
-        (output_path, labels {id: label_str}, layer_names).
+        (output_path, labels {id: label_str}, layer_names).  The sidecar key
+        also records each zone's class codes and names.
     """
     if not raster_paths:
         raise ValueError("create_zones requires at least one raster")
     if band_indices is None:
         band_indices = [1] * len(raster_paths)
+    class_key_paths = [find_class_key_path(path) for path in raster_paths]
+    if class_names is None:
+        class_names = [
+            parse_class_key(key_path) if key_path else {}
+            for key_path in class_key_paths
+        ]
+    elif len(class_names) != len(raster_paths):
+        raise ValueError("class_names must have one entry per raster")
+    class_names = [layer or {} for layer in class_names]
 
     # ── Reference grid ──────────────────────────────────────────────────────
     ref_ds = gdal.Open(str(raster_paths[0]))
@@ -603,24 +820,25 @@ def create_zones(
     del out_band, out_ds
 
     # ── Build labels from accumulated mapping ────────────────────────────────
-    labels: Dict[int, str] = {}
+    units: Dict[int, Dict[str, Any]] = {}
     for raw, seq in raw_to_seq.items():
-        parts: List[str] = []
+        parts: List[int] = []
         remainder = raw
         for i in range(n):
             div = multiplier ** (n - 1 - i)
-            parts.append(str(remainder // div))
+            parts.append(int(remainder // div))
             remainder = remainder % div
-        labels[seq] = "_".join(parts)
+        units[seq] = zone_unit(parts, class_names)
+    labels: Dict[int, str] = {zid: unit["label"] for zid, unit in units.items()}
 
     # ── Sidecar key ──────────────────────────────────────────────────────────
     key = {
         "description": "Maps each zone id to the combination of source-raster class values.",
         "layer_names": layer_names,
-        "units": {
-            str(zid): {"label": label, "values": label.split("_")}
-            for zid, label in sorted(labels.items())
-        },
+        "class_keys": [
+            Path(key_path).name if key_path else None for key_path in class_key_paths
+        ],
+        "units": {str(zid): unit for zid, unit in sorted(units.items())},
     }
     key_path = str(output_path) + ".key.json"
     try:

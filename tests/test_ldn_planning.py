@@ -689,6 +689,65 @@ class TestReportWriter(unittest.TestCase):
         self.assertEqual([cell.value for cell in sheet[6][:3]], [1, "1_1", 40])
         workbook.close()
 
+    def test_class_keys_name_land_types(self):
+        from pathlib import Path
+
+        from te_algorithms.gdal.land_deg import zones
+
+        def key(name, text):
+            path = Path(self.tmpdir) / name
+            path.write_text(text, encoding="utf-8")
+            return str(path)
+
+        cases = {
+            "comma.csv": '\ufeff"Value","Class name"\n1,"Tree, covered"\n2,Crop\n',
+            "tab.txt": "# legend\n1\tTree, covered\n2\tCrop\n",
+            "space.txt": "Code Description\n1  Tree, covered\n2 Crop\n",
+            "semicolon.csv": "name;value\nTree, covered;1\nCrop;2\n",
+            "qgis.txt": (
+                "# QGIS Generated Color Map Export File\nINTERPOLATION:DISCRETE\n"
+                "1,0,128,0,255,Tree, covered\n2,255,255,0,255,Crop\n"
+            ),
+        }
+        for name, text in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(
+                    zones.parse_class_key(key(name, text)),
+                    {1: "Tree, covered", 2: "Crop"},
+                )
+        for text in ("Forest\nCrop\n", "1,Forest\n1,Crop\n", ""):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                zones.parse_class_key(key("bad.csv", text))
+
+        values = np.where(np.arange(100).reshape(10, 10) < 50, 1, 2).astype(np.int16)
+        cover = os.path.join(self.tmpdir, "cover.tif")
+        soil = os.path.join(self.tmpdir, "Soil.tif")
+        _write_raster(values, cover, nodata=0)
+        _write_raster(np.full((10, 10), 3, dtype=np.int16), soil, nodata=0)
+        key("cover.csv", "1,Forest\n2,Crop\n")
+        key("SOIL.TXT", "3 Sandy loam\n")
+        self.assertEqual(
+            zones.find_class_key_path(cover), key("cover.csv", "1,Forest\n2,Crop\n")
+        )
+        output = os.path.join(self.tmpdir, "zones.tif")
+        _path, labels, _names = zones.create_zones([cover, soil], output)
+        self.assertEqual(
+            sorted(labels.values()), ["Crop / Sandy loam", "Forest / Sandy loam"]
+        )
+        units = zones.read_zones_key(output)["units"]
+        forest = next(unit for unit in units.values() if unit["values"][0] == "1")
+        self.assertEqual(forest["values"], ["1", "3"])
+        self.assertEqual(forest["names"], ["Forest", "Sandy loam"])
+        summary = ldn_planning.summarize_land_types(
+            output,
+            labels,
+            class_values={int(zid): unit["values"] for zid, unit in units.items()},
+        )
+        self.assertEqual(
+            {row["label"]: row["values"] for row in summary["land_types"]},
+            {"Forest / Sandy loam": ["1", "3"], "Crop / Sandy loam": ["2", "3"]},
+        )
+
 
 class TestBauScenarioComparison(unittest.TestCase):
     """Pure-Python tests for project_scenario_against_bau (no GDAL needed)."""

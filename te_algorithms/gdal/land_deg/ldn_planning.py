@@ -754,12 +754,14 @@ def summarize_land_types(
     labels: Dict[int, str],
     layer_names: Optional[List[str]] = None,
     block_rows: int = 256,
+    class_values: Optional[Dict[int, List[str]]] = None,
 ) -> Dict[str, Any]:
     """Summarize the physical area of each land type in a land-types raster.
 
     Reads the raster in row blocks. Land type ``0`` and NoData are excluded.
     Types present in the raster but missing from ``labels`` are reported with
-    their numeric id as the label.
+    their numeric id as the label. ``class_values`` gives each type's source class
+    codes; without it, legacy ``"code_code"`` labels are split.
     """
     ds, band = _open_band(land_types_path)
     gt = ds.GetGeoTransform()
@@ -796,7 +798,9 @@ def summarize_land_types(
             {
                 "land_type_id": land_type,
                 "label": label,
-                "values": label.split("_"),
+                "values": list(class_values[land_type])
+                if class_values and land_type in class_values
+                else label.split("_"),
                 "pixels": pixels.get(land_type, 0),
                 "area_km2": area,
                 "fraction": area / total if total else 0.0,
