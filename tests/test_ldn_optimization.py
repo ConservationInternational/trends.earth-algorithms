@@ -6,6 +6,7 @@ from te_algorithms.gdal.land_deg.ldn_optimization import (
     build_allocation_arrays,
     build_model,
     build_planning_units,
+    compile_scope_masks,
     compute_stratum_adjacency,
     improve_compactness,
     solve_model,
@@ -165,6 +166,91 @@ def test_planning_units_split_region_signatures_and_conserve_area():
         len({row["unit_id"] for row in result.strata if "west" in row["region_ids"]})
         == 1
     )
+
+
+def test_scope_masks_union_regions_and_intersect_land_cover():
+    region_masks = {
+        "north": np.array([[True, True, False, False]]),
+        "south": np.array([[False, False, True, True]]),
+    }
+    land_cover = np.array([[10, 20, 10, 20]])
+    interventions, goals, masks = compile_scope_masks(
+        [
+            {
+                **_intervention(),
+                "region_ids": ["north", "south"],
+                "land_cover_classes": [10],
+            }
+        ],
+        [
+            {
+                **_goal(amount=1),
+                "region_ids": ["north"],
+                "land_cover_classes": [10],
+            }
+        ],
+        region_masks=region_masks,
+        land_cover=land_cover,
+    )
+    intervention_mask = masks[interventions[0]["_scope_id"]]
+    goal_mask = masks[goals[0]["_scope_id"]]
+    assert intervention_mask.tolist() == [[True, False, True, False]]
+    assert goal_mask.tolist() == [[True, False, False, False]]
+
+
+def test_scope_masks_compile_more_than_62_regions_into_distinct_row_scopes():
+    region_masks = {
+        f"region-{index}": np.array([[index == 0, index == 1]])
+        for index in range(63)
+    }
+    interventions, _goals, masks = compile_scope_masks(
+        [{**_intervention(), "region_ids": list(region_masks)}],
+        [],
+        region_masks=region_masks,
+    )
+    units = build_planning_units(
+        np.full((1, 2), 3, dtype=np.int16),
+        np.ones((1, 2), dtype=np.float64),
+        region_masks=masks,
+    )
+    assert len(masks) == 1
+    assert interventions[0]["_scope_id"] in {
+        region_id for row in units.strata for region_id in row["region_ids"]
+    }
+
+
+def test_scoped_intervention_and_goal_are_applied_to_scope_mask():
+    arr = np.full((1, 4), 3, dtype=np.int16)
+    areas = np.ones(arr.shape, dtype=np.float64)
+    land_cover = np.array([[10, 20, 10, 20]])
+    interventions, goals, masks = compile_scope_masks(
+        [
+            {
+                **_intervention(),
+                "region_ids": ["west"],
+                "land_cover_classes": [10],
+            }
+        ],
+        [
+            {
+                **_goal(amount=1),
+                "region_ids": ["west"],
+                "land_cover_classes": [10],
+            }
+        ],
+        region_masks={"west": np.array([[True, True, False, False]])},
+        land_cover=land_cover,
+    )
+    units = build_planning_units(
+        arr,
+        areas,
+        land_types=np.ones(arr.shape, dtype=np.int32),
+        region_masks=masks,
+    )
+    model = build_model(units.strata, interventions, goals)
+    assert len(model.variable_records) == 1
+    assert model.variable_records[0]["intervention_id"] == "restore"
+    assert model.group_records[model.variable_records[0]["group_index"]]["area_km2"] == 1
 
 
 def test_model_rejects_net_goals_without_bounded_risk():
@@ -479,3 +565,35 @@ def test_writer_rounds_up_goal_unless_at_most_goal_blocks(
     assert np.count_nonzero(intervention_ids == 1) == expected_pixels
     assert summary["whole_pixel_feasible"] is feasible
     assert summary["actual_cost"] == pytest.approx(expected_pixels)
+
+
+@pytest.mark.parametrize(
+    ("max_run_seconds", "cap", "expected_limit"),
+    [(600, 180, 180), (100, 180, 90), (600, None, 540)],
+)
+def test_compactness_time_limit_leaves_time_for_writing(
+    tmp_path, max_run_seconds, cap, expected_limit
+):
+    # The MILP gets min(cap, run limit - write reserve - time used so far).
+    pytest.importorskip("osgeo")
+    from te_algorithms.gdal.land_deg.ldn_optimization import optimize_allocation
+
+    arr = np.full((4, 4), 3, dtype=np.int16)
+    report, _ = optimize_allocation(
+        arr,
+        np.ones(arr.shape),
+        [_intervention()],
+        [_goal(amount=4)],
+        geotransform=(0, 1, 0, 0, 0, -1),
+        projection="",
+        output_path=str(tmp_path / "allocation.tif"),
+        settings={
+            "planning_unit_target_cells": 10**9,
+            "max_run_seconds": max_run_seconds,
+            "compactness_time_limit_seconds": cap,
+        },
+    )
+    assert report["compactness"]["time_limit_seconds"] == pytest.approx(
+        expected_limit, abs=5
+    )
+    assert report["compactness"]["time_limit_seconds"] <= expected_limit

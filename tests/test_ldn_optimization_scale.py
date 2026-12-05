@@ -10,6 +10,9 @@ pixels; ``TE_LDN_SCALE_REPORT`` writes the stage diagnostics as JSON. Running
 this module directly prints the diagnostics::
 
     python tests/test_ldn_optimization_scale.py [scale] [report.json]
+
+The script also reads ``TE_LDN_MODES``, ``TE_LDN_BACKEND``,
+``TE_LDN_MAX_CANDIDATES``, ``TE_LDN_COMPACTNESS_SECONDS`` and ``TE_LDN_MIP_GAP``.
 """
 
 import json
@@ -23,6 +26,9 @@ import numpy as np
 import pytest
 
 from te_algorithms.gdal.land_deg.ldn_optimization import (
+    DEFAULT_COMPACTNESS_MIP_GAP,
+    DEFAULT_COMPACTNESS_TIME_LIMIT,
+    _write_reserve_seconds,
     build_allocation_arrays,
     build_model,
     build_planning_units,
@@ -294,8 +300,15 @@ def run_colombia_diagnostics(
     target_cells=500_000,
     backend="scipy",
     modes=("standard",),
+    compactness_time_limit=DEFAULT_COMPACTNESS_TIME_LIMIT,
+    mip_gap=DEFAULT_COMPACTNESS_MIP_GAP,
 ):
-    """Run every optimizer stage separately and return per-stage diagnostics."""
+    """Run every optimizer stage separately and return per-stage diagnostics.
+
+    Deadlines follow ``optimize_allocation``: ``time_limit`` runs from the start of
+    planning-unit construction, less the write reserve, and the compactness MILP
+    gets at most ``compactness_time_limit`` of it.
+    """
     stages = {}
 
     def stage(name, func):
@@ -311,6 +324,8 @@ def run_colombia_diagnostics(
 
     run_started = time.monotonic()
     data = stage("scenario", lambda: build_colombia_scenario(scale))
+    optimizer_started = time.monotonic()
+    solve_deadline = optimizer_started + time_limit - _write_reserve_seconds(time_limit)
     units = stage(
         "planning_units",
         lambda: build_planning_units(
@@ -337,9 +352,13 @@ def run_colombia_diagnostics(
             region_areas_km2=region_areas,
         ),
     )
-    lp_started = time.monotonic()
     result = stage(
-        "lp", lambda: solve_model(model, backend=backend, time_limit=time_limit)
+        "lp",
+        lambda: solve_model(
+            model,
+            backend=backend,
+            time_limit=max(1.0, solve_deadline - time.monotonic()),
+        ),
     )
     adjacency = stage(
         "adjacency",
@@ -425,7 +444,9 @@ def run_colombia_diagnostics(
 
     diagnostics["runs"]["off"] = summarise(write("write_off", None, None))
     for mode in modes:
-        remaining = max(1.0, time_limit - (time.monotonic() - lp_started))
+        remaining = max(
+            0.0, min(compactness_time_limit, solve_deadline - time.monotonic())
+        )
         compact = stage(
             f"compactness_{mode}",
             lambda mode=mode, remaining=remaining: improve_compactness(
@@ -438,6 +459,7 @@ def run_colombia_diagnostics(
                 max_candidates=max_candidates,
                 backend=backend,
                 time_limit=remaining,
+                mip_rel_gap=mip_gap,
                 adjacency=adjacency,
             ),
         )
@@ -453,6 +475,8 @@ def run_colombia_diagnostics(
                 "candidates",
                 "milp_status",
                 "milp_gap",
+                "mip_rel_gap_target",
+                "time_limit_seconds",
                 "milp_seconds",
                 "milp_columns",
                 "milp_rows",
@@ -464,6 +488,10 @@ def run_colombia_diagnostics(
         }
         diagnostics["runs"][mode] = run
     diagnostics["total_seconds"] = round(time.monotonic() - run_started, 1)
+    # Excludes the synthetic inputs and the extra compactness-Off write.
+    diagnostics["optimizer_seconds"] = round(
+        time.monotonic() - optimizer_started - stages["write_off"]["seconds"], 1
+    )
     diagnostics["peak_rss_gb"] = max(s["peak_rss_gb"] for s in stages.values())
     return diagnostics
 
@@ -505,7 +533,7 @@ def test_colombia_scale():
             json.dump(diagnostics, handle, indent=2, default=str)
     print(json.dumps(diagnostics, indent=2, default=str))
     _check(diagnostics)
-    assert diagnostics["total_seconds"] < 600 + 120
+    assert diagnostics["optimizer_seconds"] <= 600
 
 
 if __name__ == "__main__":
@@ -516,6 +544,10 @@ if __name__ == "__main__":
         modes=tuple(os.environ.get("TE_LDN_MODES", "standard").split(",")),
         backend=os.environ.get("TE_LDN_BACKEND", "scipy"),
         max_candidates=int(os.environ.get("TE_LDN_MAX_CANDIDATES", "500000")),
+        compactness_time_limit=float(
+            os.environ.get("TE_LDN_COMPACTNESS_SECONDS", DEFAULT_COMPACTNESS_TIME_LIMIT)
+        ),
+        mip_gap=float(os.environ.get("TE_LDN_MIP_GAP", DEFAULT_COMPACTNESS_MIP_GAP)),
     )
     text = json.dumps(result, indent=2, default=str)
     if len(sys.argv) > 2:

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
+import json
 import logging
 import math
 import time
@@ -72,6 +74,78 @@ def _as_mapping(value: Any) -> dict:
     if hasattr(value, "dump"):
         return value.dump()
     raise TypeError("Interventions and goals must be mappings or schema objects.")
+
+
+def compile_scope_masks(
+    interventions: Sequence[Any],
+    goals: Sequence[Any],
+    region_masks: Optional[Mapping[str, np.ndarray]] = None,
+    land_cover: Optional[np.ndarray] = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, np.ndarray]]:
+    """Compile each row's area and land-cover filters into a stable mask.
+
+    Multiple region IDs are unioned, then intersected with selected land-cover
+    classes. Rows with the same scope share one mask.
+    """
+    available_regions = region_masks or {}
+    rows = []
+    for row in interventions:
+        rows.append(("intervention", _as_mapping(row)))
+    for row in goals:
+        rows.append(("goal", _as_mapping(row)))
+    if not available_regions and land_cover is None:
+        shape = None
+    elif available_regions:
+        shape = next(iter(available_regions.values())).shape
+    else:
+        shape = land_cover.shape
+    if shape is not None and land_cover is not None and land_cover.shape != shape:
+        raise ValueError("Land-cover scope raster must match the planning grid.")
+
+    masks: dict[str, np.ndarray] = {}
+    for _kind, row in rows:
+        region_ids = sorted(set(map(str, row.get("region_ids") or ())))
+        classes = sorted(set(map(int, row.get("land_cover_classes") or ())))
+        if not region_ids and not classes:
+            row["_scope_id"] = None
+            continue
+        if shape is None:
+            raise ValueError("Scoped rows require an aligned planning raster.")
+        unknown = set(region_ids) - set(available_regions)
+        if unknown:
+            raise ValueError(
+                f"Unknown scope region IDs: {', '.join(sorted(unknown))}."
+            )
+        key_data = json.dumps(
+            {"regions": region_ids, "land_cover_classes": classes},
+            separators=(",", ":"),
+            sort_keys=True,
+        )
+        scope_id = "scope-" + hashlib.sha256(key_data.encode("utf-8")).hexdigest()[:16]
+        row["_scope_id"] = scope_id
+        if scope_id in masks:
+            continue
+        mask = np.ones(shape, dtype=bool)
+        if region_ids:
+            area_mask = np.zeros(shape, dtype=bool)
+            for region_id in region_ids:
+                region_mask = available_regions[region_id]
+                if region_mask.shape != shape:
+                    raise ValueError(
+                        f"Scope region {region_id!r} does not match the planning grid."
+                    )
+                area_mask |= region_mask
+            mask &= area_mask
+        if classes:
+            if land_cover is None:
+                raise ValueError(
+                    "Land-cover classes are selected but no land-cover layer is available."
+                )
+            mask &= np.isin(land_cover, classes)
+        masks[scope_id] = mask
+    intervention_rows = [row for kind, row in rows if kind == "intervention"]
+    goal_rows = [row for kind, row in rows if kind == "goal"]
+    return intervention_rows, goal_rows, masks
 
 
 def _validate_raster_shapes(*arrays: Optional[np.ndarray]) -> Tuple[int, int]:
@@ -187,7 +261,7 @@ def build_planning_units(
         region_masks = {}
     if len(region_masks) > 62:
         raise ValueError(
-            "At most 62 region masks can be represented in a unit signature."
+            "At most 62 distinct row scopes can be represented in a unit signature."
         )
     for region_id, mask in region_masks.items():
         if mask.shape != shape:
@@ -365,10 +439,20 @@ def build_planning_units(
 
 
 def _eligible_for_goal(group: Mapping[str, Any], goal: Mapping[str, Any]) -> bool:
-    region = goal.get("region_id")
-    if region not in (None, "", "national") and region not in group["region_ids"]:
+    scope_id = goal.get("_scope_id")
+    if scope_id is not None and scope_id not in group["region_ids"]:
         return False
     land_types = goal.get("land_types")
+    return not land_types or int(group["land_type"]) in set(map(int, land_types))
+
+
+def _eligible_for_intervention_group(
+    group: Mapping[str, Any], intervention: Mapping[str, Any]
+) -> bool:
+    scope_id = intervention.get("_scope_id")
+    if scope_id is not None and scope_id not in group["region_ids"]:
+        return False
+    land_types = intervention.get("land_types")
     return not land_types or int(group["land_type"]) in set(map(int, land_types))
 
 
@@ -456,12 +540,9 @@ def build_model(
     for group_index, group in enumerate(group_records):
         for intervention in intervention_rows:
             eligible_classes = set(map(int, intervention.get("arr_classes", ())))
-            eligible_land_types = intervention.get("land_types")
             if int(group["arr_class"]) not in eligible_classes:
                 continue
-            if eligible_land_types and int(group["land_type"]) not in set(
-                map(int, eligible_land_types)
-            ):
+            if not _eligible_for_intervention_group(group, intervention):
                 continue
             variables.append(
                 {
@@ -495,10 +576,8 @@ def build_model(
                 in set(
                     map(int, intervention_by_id[intervention_id].get("arr_classes", ()))
                 )
-                and (
-                    not intervention_by_id[intervention_id].get("land_types")
-                    or int(group["land_type"])
-                    in set(map(int, intervention_by_id[intervention_id]["land_types"]))
+                and _eligible_for_intervention_group(
+                    group, intervention_by_id[intervention_id]
                 )
                 for intervention_id in ids
             )
@@ -514,8 +593,12 @@ def build_model(
         elif unit == "percent_eligible":
             target = amount / 100.0 * reference_area
         elif unit == "percent_region":
-            region_id = goal.get("region_id") or "national"
-            region_area = (region_areas_km2 or {}).get(region_id, reference_area)
+            scope_id = goal.get("_scope_id")
+            region_area = (
+                (region_areas_km2 or {}).get(scope_id, reference_area)
+                if scope_id is not None
+                else reference_area
+            )
             target = amount / 100.0 * float(region_area)
         elif unit == "custom":
             ha_per_unit = goal.get("hectares_per_unit")
@@ -537,9 +620,7 @@ def build_model(
                     map(int, intervention.get("arr_classes", ()))
                 ):
                     continue
-                if intervention.get("land_types") and int(
-                    group["land_type"]
-                ) not in set(map(int, intervention["land_types"])):
+                if not _eligible_for_intervention_group(group, intervention):
                     continue
                 best = max(best, _goal_coefficient(group, intervention, goal))
             capacity += group["area_km2"] * best
@@ -568,15 +649,8 @@ def build_model(
                         intervention_by_id[intervention_id].get("arr_classes", ()),
                     )
                 )
-                and (
-                    not intervention_by_id[intervention_id].get("land_types")
-                    or int(group["land_type"])
-                    in set(
-                        map(
-                            int,
-                            intervention_by_id[intervention_id]["land_types"],
-                        )
-                    )
+                and _eligible_for_intervention_group(
+                    group, intervention_by_id[intervention_id]
                 )
                 for intervention_id in ids
             )
@@ -965,6 +1039,18 @@ def solve_model(
 
 COMPACTNESS_MODES = ("off", "standard", "strong")
 ADJACENCY_MODES = ("same_intervention", "any_intervention")
+# The compactness MILP gains little after a few minutes at national scale (about 0.3%
+# boundary from 120 s to 600 s for a Colombia-sized run), so it stops at whichever of
+# these comes first.
+DEFAULT_COMPACTNESS_TIME_LIMIT = 180
+DEFAULT_COMPACTNESS_MIP_GAP = 0.02
+
+
+def _write_reserve_seconds(time_limit: float) -> float:
+    """Part of the run-time limit kept back for writing rasters after solving."""
+    return min(60.0, 0.1 * float(time_limit))
+
+
 _AREA_TOL = 1e-10
 
 
@@ -1309,14 +1395,20 @@ def _solve_milp(
     threads: int,
     warm_start: Optional[np.ndarray],
     killed_callback=None,
+    mip_rel_gap: Optional[float] = None,
 ) -> Tuple[str, Optional[np.ndarray], Optional[float]]:
-    """Solve a MILP with HiGHS; returns (status, solution, relative gap)."""
+    """Solve a MILP with HiGHS; returns (status, solution, relative gap).
+
+    HiGHS reports "optimal" once the relative gap is within ``mip_rel_gap``.
+    """
     if backend == "scipy":
         from scipy.optimize import Bounds, LinearConstraint, milp
 
         options: dict[str, Any] = {"disp": False}
         if time_limit is not None:
             options["time_limit"] = float(time_limit)
+        if mip_rel_gap is not None:
+            options["mip_rel_gap"] = float(mip_rel_gap)
         result = milp(
             c,
             integrality=integrality,
@@ -1340,6 +1432,8 @@ def _solve_milp(
     highs.setOptionValue("threads", int(threads))
     if time_limit is not None:
         highs.setOptionValue("time_limit", float(time_limit))
+    if mip_rel_gap is not None:
+        highs.setOptionValue("mip_rel_gap", float(mip_rel_gap))
     lp = highspy.HighsLp()
     lp.num_col_ = len(c)
     lp.num_row_ = matrix.shape[0]
@@ -1411,6 +1505,7 @@ def improve_compactness(
     threads: int = 0,
     killed_callback=None,
     adjacency: Optional[StratumAdjacency] = None,
+    mip_rel_gap: float = DEFAULT_COMPACTNESS_MIP_GAP,
 ) -> CompactnessResult:
     """Choose which strata receive the LP's treated area so patches are compact.
 
@@ -1422,7 +1517,8 @@ def improve_compactness(
     use, or only those in use when that exceeds ``max_candidates``. A greedy
     region-growing allocation is always computed; it
     warm-starts highspy and is returned when the MILP is skipped, fails, or is not
-    better.
+    better. The MILP stops at ``time_limit`` or once its relative gap is within
+    ``mip_rel_gap``.
     """
     from scipy.sparse import coo_matrix, csr_matrix, hstack, vstack
 
@@ -1434,6 +1530,8 @@ def improve_compactness(
         raise ValueError("outer_edge_factor must be between zero and one.")
     if weight <= 0:
         raise ValueError("compactness weight must be positive.")
+    if not 0 <= mip_rel_gap < 1:
+        raise ValueError("mip_rel_gap must be at least zero and below one.")
     if result.status != "optimal":
         raise ValueError("Compactness requires an optimal LP solution.")
     if planning_units.stratum_ids is None:
@@ -1478,6 +1576,8 @@ def improve_compactness(
         "adjacency": adjacency_mode,
         "outer_edge_factor": float(outer_edge_factor),
         "weight": float(weight) if mode == "strong" else None,
+        "time_limit_seconds": time_limit,
+        "mip_rel_gap_target": float(mip_rel_gap),
     }
 
     tie_rule = _disaggregate_by_tie_rule(model, values, planning_units.strata)
@@ -1778,6 +1878,7 @@ def improve_compactness(
             threads,
             warm,
             killed_callback,
+            mip_rel_gap,
         )
         report.update(
             {
@@ -1799,7 +1900,7 @@ def improve_compactness(
                 }
                 report["method"] = "milp"
                 report["reason"] = (
-                    "Optimal compactness MILP."
+                    "Compactness MILP solved within the gap tolerance."
                     if status == "optimal"
                     else "Best compactness MILP solution within the time limit."
                 )
@@ -2327,6 +2428,7 @@ def optimize_allocation(
     score_nodata: Optional[float] = None,
     killed_callback=None,
     progress_callback=None,
+    land_cover_scope: Optional[np.ndarray] = None,
 ) -> Tuple[dict[str, Any], Optional[str]]:
     """Build units, solve, and write an allocation for aligned raster arrays."""
     run_started = time.monotonic()
@@ -2339,10 +2441,68 @@ def optimize_allocation(
     compactness_max_candidates = int(
         setting_values.get("compactness_max_candidates", 500_000)
     )
+    compactness_time_limit = setting_values.get(
+        "compactness_time_limit_seconds", DEFAULT_COMPACTNESS_TIME_LIMIT
+    )
+    compactness_mip_gap = float(
+        setting_values.get("compactness_mip_gap", DEFAULT_COMPACTNESS_MIP_GAP)
+    )
+    # Solver stages stop early enough to leave time for writing the rasters, so
+    # the whole run ends within max_run_seconds.
+    solve_deadline = (
+        None
+        if time_limit is None
+        else run_started + time_limit - _write_reserve_seconds(time_limit)
+    )
+
+    def solve_seconds_left() -> Optional[float]:
+        if solve_deadline is None:
+            return None
+        return max(0.0, solve_deadline - time.monotonic())
+
     if land_types is None:
         land_types = np.ones(arr.shape, dtype=np.int32)
     if land_types.shape != arr.shape:
         raise ValueError("Land-type values must match the ARR raster.")
+    if land_cover_scope is not None and land_cover_scope.shape != arr.shape:
+        raise ValueError("Land-cover scope values must match the ARR raster.")
+    scoped_interventions, scoped_goals, compiled_scope_masks = compile_scope_masks(
+        interventions,
+        goals,
+        region_masks=region_masks,
+        land_cover=land_cover_scope,
+    )
+    planning_region_masks = dict(compiled_scope_masks)
+    scope_goal_regions = []
+    for goal in scoped_goals:
+        scope_id = goal.get("_scope_id")
+        if scope_id is None:
+            continue
+        amount = float(goal.get("amount", 0))
+        unit = goal.get("unit", "km2")
+        if unit == "ha":
+            target_km2 = amount / 100.0
+        elif unit == "km2":
+            target_km2 = amount
+        elif unit == "custom":
+            target_km2 = amount * float(goal.get("hectares_per_unit") or 0) / 100.0
+        elif unit == "percent_region":
+            target_km2 = amount / 100.0 * float(
+                np.sum(
+                    pixel_areas_km2[compiled_scope_masks[scope_id]]
+                )
+            )
+        else:
+            target_km2 = 0.0
+        if target_km2 > 0:
+            scope_goal_regions.append(
+                {"region_id": scope_id, "target_km2": target_km2}
+            )
+    for request in goal_regions or ():
+        region_id = request.get("region_id")
+        if region_id in (region_masks or {}):
+            planning_region_masks.setdefault(region_id, region_masks[region_id])
+            scope_goal_regions.append(dict(request))
     if killed_callback and killed_callback():
         raise RuntimeError("Optimization cancelled before planning-unit construction.")
     planning_units = build_planning_units(
@@ -2351,8 +2511,8 @@ def optimize_allocation(
         land_types=land_types,
         priority_scores=priority_scores,
         priority_coverage=priority_coverage,
-        region_masks=region_masks,
-        goal_regions=goal_regions,
+        region_masks=planning_region_masks,
+        goal_regions=scope_goal_regions,
         risk_values=risk_values,
         cost_multipliers=cost_multipliers,
         target_cells=int(setting_values.get("planning_unit_target_cells", 500_000)),
@@ -2366,14 +2526,14 @@ def optimize_allocation(
     region_areas = {
         "national": float(np.sum(pixel_areas_km2[planning_units.unit_ids >= 0]))
     }
-    for region_id, mask in (region_masks or {}).items():
-        region_areas[region_id] = float(
+    for scope_id, mask in planning_region_masks.items():
+        region_areas[scope_id] = float(
             np.sum(pixel_areas_km2[(planning_units.unit_ids >= 0) & mask])
         )
     model = build_model(
         planning_units.strata,
-        interventions,
-        goals,
+        scoped_interventions,
+        scoped_goals,
         objective=setting_values.get("objective", "min_cost"),
         budget=setting_values.get("budget"),
         region_areas_km2=region_areas,
@@ -2383,7 +2543,7 @@ def optimize_allocation(
     result = solve_model(
         model,
         backend=setting_values.get("solver_backend", "scipy"),
-        time_limit=time_limit,
+        time_limit=None if time_limit is None else max(1.0, solve_seconds_left()),
         threads=setting_values.get("threads", 0),
         killed_callback=killed_callback,
         progress_callback=lambda pct: (
@@ -2407,6 +2567,11 @@ def optimize_allocation(
             ),
             "planning_unit_size_km": setting_values.get("planning_unit_size_km"),
             "compactness_max_candidates": compactness_max_candidates,
+            "compactness_time_limit_seconds": compactness_time_limit,
+            "compactness_mip_gap": compactness_mip_gap,
+            "write_reserve_seconds": None
+            if time_limit is None
+            else _write_reserve_seconds(time_limit),
             "solver_backend": setting_values.get("solver_backend", "scipy"),
             "threads": setting_values.get("threads", 0),
             "compactness": compactness,
@@ -2434,17 +2599,19 @@ def optimize_allocation(
     else:
         if progress_callback:
             progress_callback(70.0)
-        remaining = (
-            None
-            if time_limit is None
-            else max(0.0, time_limit - (time.monotonic() - run_started))
-        )
+        remaining = solve_seconds_left()
+        if compactness_time_limit is not None:
+            remaining = (
+                float(compactness_time_limit)
+                if remaining is None
+                else min(remaining, float(compactness_time_limit))
+            )
         compact = improve_compactness(
             planning_units,
             pixel_areas_km2,
             model,
             result,
-            interventions,
+            scoped_interventions,
             mode=compactness,
             weight=float(setting_values.get("compactness_weight", 1.0)),
             adjacency_mode=adjacency_mode,
@@ -2456,6 +2623,7 @@ def optimize_allocation(
             time_limit=remaining,
             threads=setting_values.get("threads", 0),
             killed_callback=killed_callback,
+            mip_rel_gap=compactness_mip_gap,
         )
         stratum_demands = compact.stratum_demands
         report["compactness"] = compact.report
