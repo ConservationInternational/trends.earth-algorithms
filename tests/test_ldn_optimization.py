@@ -3,7 +3,6 @@ import pytest
 
 from te_algorithms.gdal.land_deg.ldn_optimization import (
     allocation_patch_metrics,
-    bins_per_layer,
     build_allocation_arrays,
     build_model,
     build_planning_units,
@@ -273,7 +272,11 @@ def test_value_bins_keep_exact_totals_and_split_distinct_values():
     soc = rng.gamma(2.0, 30.0, size=arr.shape)
     for bins in (4, 32):
         units = build_planning_units(
-            arr, areas, value_layers={"soc": soc}, target_cells=1, value_bins=bins
+            arr,
+            areas,
+            value_layers={"soc": soc},
+            target_cells=1,
+            value_layer_bins={"soc": bins},
         )
         assert len(units.strata) == bins
         assert sum(row["values"]["soc"] for row in units.strata) == pytest.approx(
@@ -293,9 +296,88 @@ def test_quantize_is_exact_for_few_values():
     codes, representatives = quantize(values, mask, 8)
     assert codes.tolist() == [[0, 1, 1, -1]]
     assert list(representatives) == pytest.approx([1.0, 5.0])
-    assert bins_per_layer(32, 1) == 32
-    assert bins_per_layer(32, 2) == 5
-    assert bins_per_layer(32, 3) == 4
+
+
+@pytest.mark.parametrize(
+    "counts",
+    [
+        {"soc": 32, "habitat": 32},
+        {"soc": 2, "habitat": 32},
+        {"soc": 16, "habitat": 8},
+        {"soc": 32, "habitat": 32, "slope": 32},
+    ],
+)
+def test_each_value_layer_keeps_its_requested_resolution(counts):
+    rows, cols = np.indices((32, 32))
+    layers = {"soc": rows, "habitat": cols, "slope": rows + cols}
+    arr = np.full(rows.shape, 3, dtype=np.int16)
+    units = build_planning_units(
+        arr,
+        np.ones(arr.shape),
+        value_layers={key: layers[key] for key in counts},
+        value_layer_bins={key: count for key, count in counts.items() if count != 32},
+        target_cells=1,
+    )
+    assert units.value_bins == counts
+    for index, (layer_id, count) in enumerate(counts.items()):
+        assert len({row["value_codes"][index] for row in units.strata}) == count
+        assert sum(row["values"][layer_id] for row in units.strata) == pytest.approx(
+            layers[layer_id].sum() * 100.0
+        )
+
+
+def test_strata_guard_counts_actual_combinations_without_coarsening():
+    values = np.arange(64, dtype=np.float64).reshape(8, 8)
+    arr = np.full(values.shape, 3, dtype=np.int16)
+    kwargs = {
+        "value_layers": {"soc": values, "habitat": values, "slope": values},
+        "target_cells": 1,
+    }
+    units = build_planning_units(arr, np.ones(arr.shape), max_strata=32, **kwargs)
+    assert len(units.strata) == 32
+    assert units.value_bins == {"soc": 32, "habitat": 32, "slope": 32}
+    with pytest.raises(
+        ValueError, match=r"32 planning strata, exceeding the maximum of 31"
+    ):
+        build_planning_units(arr, np.ones(arr.shape), max_strata=31, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"value_layer_bins": {"soc": 1}},
+        {"value_layer_bins": {"soc": 1025}},
+        {"value_layer_bins": {"soc": 4.5}},
+        {"value_layer_bins": {"soc": True}},
+        {"value_layer_bins": {"unknown": 16}},
+        {"cost_risk_bins": 1},
+        {"max_strata": 0},
+    ],
+)
+def test_invalid_resolution_settings_are_rejected(kwargs):
+    arr = np.full((2, 2), 3, dtype=np.int16)
+    with pytest.raises(ValueError):
+        build_planning_units(
+            arr, np.ones(arr.shape), value_layers={"soc": np.ones(arr.shape)}, **kwargs
+        )
+
+
+def test_cost_risk_bins_are_independent_of_value_layer_bins():
+    values = np.arange(64, dtype=np.float64).reshape(8, 8)
+    arr = np.full(values.shape, 3, dtype=np.int16)
+    units = build_planning_units(
+        arr,
+        np.ones(arr.shape),
+        value_layers={"soc": values},
+        value_layer_bins={"soc": 16},
+        risk_values=values / 64.0,
+        cost_multipliers=values + 1,
+        cost_risk_bins=8,
+        target_cells=1,
+    )
+    assert len({row["value_codes"][0] for row in units.strata}) == 16
+    assert len({row["cost_code"] for row in units.strata}) == 8
+    assert len({row["risk_code"] for row in units.strata}) == 8
 
 
 def test_exclusion_mask_unions_regions_and_land_cover_classes():
@@ -730,6 +812,26 @@ def test_optimize_allocation_reports_compactness_and_patches(tmp_path):
     assert patches["boundary_km"] == pytest.approx(8)
 
 
+def test_optimizer_enforces_strata_limit_before_solving(tmp_path):
+    arr = np.full((4, 4), 3, dtype=np.int16)
+    output = tmp_path / "allocation.tif"
+    with pytest.raises(
+        ValueError, match=r"16 planning strata, exceeding the maximum of 15"
+    ):
+        optimize_allocation(
+            arr,
+            np.ones(arr.shape),
+            [_intervention()],
+            [_goal(amount=4), _maximize()],
+            geotransform=(0, 1, 0, 0, 0, -1),
+            projection="",
+            output_path=str(output),
+            value_layers={"soc": np.arange(16).reshape(arr.shape)},
+            settings={"max_strata": 15},
+        )
+    assert not output.exists()
+
+
 def test_writer_carries_sub_pixel_remainders_within_a_group():
     # Two units in one group with fractional demands 2.5 + 1.5 must still write 4 km².
     arr = np.full((2, 4), 3, dtype=np.int16)
@@ -864,6 +966,7 @@ def test_most_soc_on_30_percent_of_forest_matches_brute_force(tmp_path):
         output_path=str(tmp_path / "allocation.tif"),
         land_cover_scope=land_cover,
         value_layers={"soc": soc, "unused": np.full(arr.shape, np.nan)},
+        value_layer_bins={"soc": 48, "unused": 2},
         settings={
             "planning_unit_target_cells": 10**9,
             "objective": "max_benefit",
@@ -886,6 +989,9 @@ def test_most_soc_on_30_percent_of_forest_matches_brute_force(tmp_path):
     assert captured >= 0.99 * best
     # The unused layer is not referenced by a goal, so its nodata masks nothing.
     assert report["planning_units"]["value_nodata_area_km2"] == 0
+    assert report["planning_units"]["value_bins"] == {"soc": 48}
+    assert report["settings"]["value_layer_bins"] == {"soc": 48}
+    assert report["settings"]["max_strata"] == 2_000_000
     assert [stage["kind"] for stage in report["stages"]] == ["benefit", "cost"]
 
 

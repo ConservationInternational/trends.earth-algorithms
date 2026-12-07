@@ -23,6 +23,7 @@ OBJECTIVES = ("min_cost", "max_benefit", "best_progress")
 OBJECTIVE_DIRECTIONS = ("maximize", "minimize")
 COMBINATIONS = ("weighted", "ordered")
 DEFAULT_VALUE_BINS = 32
+DEFAULT_MAX_STRATA = 2_000_000
 DEFAULT_OBJECTIVE_TOLERANCE = 0.001
 
 
@@ -250,13 +251,6 @@ def quantize(
     return codes, representatives
 
 
-def bins_per_layer(total_bins: int, n_layers: int) -> int:
-    """Quantile bins for each of ``n_layers`` layers so strata stay bounded."""
-    if n_layers <= 0:
-        return int(total_bins)
-    return max(4, int(math.floor(float(total_bins) ** (1.0 / n_layers) + 1e-9)))
-
-
 def build_planning_units(
     arr: np.ndarray,
     pixel_areas_km2: np.ndarray,
@@ -271,7 +265,9 @@ def build_planning_units(
     arr_nodata: int = -32768,
     land_type_nodata: Optional[int] = None,
     exclusion_mask: Optional[np.ndarray] = None,
-    value_bins: int = DEFAULT_VALUE_BINS,
+    value_layer_bins: Optional[Mapping[str, int]] = None,
+    cost_risk_bins: int = DEFAULT_VALUE_BINS,
+    max_strata: int = DEFAULT_MAX_STRATA,
 ) -> PlanningUnits:
     """Derive aligned grid units and class/land-type/value strata.
 
@@ -285,10 +281,38 @@ def build_planning_units(
     Pixels lacking any layer's value, or inside ``exclusion_mask``, are not
     eligible for any intervention. Each layer is split into quantile bins whose
     codes are part of the stratum key; strata keep the exact value total
-    (density x hectares) of their pixels. Continuous cost and risk rasters are
-    binned the same way, keeping exact area-weighted means per stratum.
+    (density x hectares) of their pixels. ``value_layer_bins`` sets each layer's
+    bin count independently (default 32); adding layers never reduces it.
+    ``cost_risk_bins`` independently controls cost and risk raster binning.
+    If the actual number of strata exceeds ``max_strata``, construction stops
+    before summaries and model construction, without coarsening any layer.
     """
     value_layers = dict(value_layers or {})
+    value_layer_bins = dict(value_layer_bins or {})
+    unknown_layers = set(value_layer_bins) - set(value_layers)
+    if unknown_layers:
+        raise ValueError(
+            f"Class counts reference unknown value layers: {sorted(unknown_layers)}"
+        )
+    layer_bins = {
+        layer_id: value_layer_bins.get(layer_id, DEFAULT_VALUE_BINS)
+        for layer_id in value_layers
+    }
+    for name, count in [*layer_bins.items(), ("Cost/risk", cost_risk_bins)]:
+        if (
+            isinstance(count, bool)
+            or not isinstance(count, (int, np.integer))
+            or not 2 <= count <= 1024
+        ):
+            raise ValueError(
+                f"Class count for {name!r} must be an integer between 2 and 1024."
+            )
+    if (
+        isinstance(max_strata, bool)
+        or not isinstance(max_strata, (int, np.integer))
+        or max_strata < 1
+    ):
+        raise ValueError("max_strata must be a positive integer.")
     shape = _validate_raster_shapes(
         arr,
         pixel_areas_km2,
@@ -310,8 +334,6 @@ def build_planning_units(
         raise ValueError("Cost raster values must be non-negative.")
     if target_cells < 1:
         raise ValueError("target_cells must be at least one.")
-    if value_bins < 1:
-        raise ValueError("value_bins must be at least one.")
     if np.any(~np.isfinite(pixel_areas_km2)) or np.any(pixel_areas_km2 < 0):
         raise ValueError("Pixel areas must be finite and non-negative.")
     land = np.ones(shape, dtype=np.int32) if land_types is None else land_types
@@ -389,7 +411,6 @@ def build_planning_units(
     unit_ids = np.full(shape, -1, dtype=np.int32)
     unit_ids[valid] = inverse.astype(np.int32)
 
-    layer_bins = bins_per_layer(value_bins, len(value_layers))
     empty = PlanningUnits(
         unit_ids=unit_ids,
         strata=[],
@@ -398,7 +419,7 @@ def build_planning_units(
         stratum_ids=np.full(shape, -1, dtype=np.int32),
         excluded_area_km2=excluded_area,
         value_nodata_area_km2=value_nodata_area,
-        value_bins={layer_id: layer_bins for layer_id in value_layers},
+        value_bins=layer_bins,
     )
     if cost_multipliers is not None:
         eligible &= np.isfinite(cost_multipliers)
@@ -410,13 +431,14 @@ def build_planning_units(
     if risk_values is None:
         risk_codes = np.zeros(shape, dtype=np.int64)
     else:
-        risk_codes, _ = quantize(risk_values, eligible, value_bins)
+        risk_codes, _ = quantize(risk_values, eligible, cost_risk_bins)
     if cost_multipliers is None:
         cost_codes = np.zeros(shape, dtype=np.int64)
     else:
-        cost_codes, _ = quantize(cost_multipliers, eligible, value_bins)
+        cost_codes, _ = quantize(cost_multipliers, eligible, cost_risk_bins)
     value_codes = [
-        quantize(layer, eligible, layer_bins)[0] for layer in value_layers.values()
+        quantize(layer, eligible, layer_bins[layer_id])[0]
+        for layer_id, layer in value_layers.items()
     ]
     group_keys = np.stack(
         (
@@ -431,6 +453,14 @@ def build_planning_units(
         axis=1,
     )
     keys, group_index = np.unique(group_keys, axis=0, return_inverse=True)
+    if len(keys) > max_strata:
+        raise ValueError(
+            f"The plan contains {len(keys):,} planning strata, exceeding the "
+            f"maximum of {max_strata:,}. Reduce value-layer class counts, "
+            "reduce cost/risk classes, use a coarser planning grid, or explicitly "
+            "raise Maximum planning strata if sufficient memory is available. "
+            "No class counts were reduced automatically."
+        )
     group_index = np.asarray(group_index).ravel()
     pixel_area = pixel_areas_km2[eligible]
     areas = np.bincount(group_index, weights=pixel_area, minlength=len(keys))
@@ -2871,12 +2901,14 @@ def optimize_allocation(
     killed_callback=None,
     progress_callback=None,
     land_cover_scope: Optional[np.ndarray] = None,
+    value_layer_bins: Optional[Mapping[str, int]] = None,
 ) -> Tuple[dict[str, Any], Optional[str]]:
     """Build units, solve, and write an allocation for aligned raster arrays.
 
     ``value_layers`` maps value-layer IDs to per-hectare density arrays (NaN for
     nodata). Only layers referenced by a goal are used; pixels lacking a value in
-    any of them are ineligible. ``exclusion_mask`` marks plan-level exclusions.
+    any of them are ineligible. ``value_layer_bins`` sets independent bin counts
+    for those layers. ``exclusion_mask`` marks plan-level exclusions.
     """
     run_started = time.monotonic()
     setting_values = _as_mapping(settings) if settings is not None else {}
@@ -2925,6 +2957,11 @@ def optimize_allocation(
         raise ValueError(
             f"Goals reference value layers that were not supplied: "
             f"{sorted(unknown_layers)}"
+        )
+    unknown_bin_layers = set(value_layer_bins or {}) - set(value_layers or {})
+    if unknown_bin_layers:
+        raise ValueError(
+            f"Class counts reference unknown value layers: {sorted(unknown_bin_layers)}"
         )
     used_value_layers = {
         layer_id: np.asarray(value_layers[layer_id], dtype=np.float64)
@@ -2981,7 +3018,13 @@ def optimize_allocation(
         arr_nodata=arr_nodata,
         land_type_nodata=land_type_nodata,
         exclusion_mask=exclusion_mask,
-        value_bins=int(setting_values.get("value_bins", DEFAULT_VALUE_BINS)),
+        value_layer_bins={
+            layer_id: count
+            for layer_id, count in (value_layer_bins or {}).items()
+            if layer_id in used_value_layers
+        },
+        cost_risk_bins=setting_values.get("cost_risk_bins", DEFAULT_VALUE_BINS),
+        max_strata=setting_values.get("max_strata", DEFAULT_MAX_STRATA),
     )
     if progress_callback:
         progress_callback(20.0)
@@ -3053,7 +3096,9 @@ def optimize_allocation(
             "compactness_adjacency": adjacency_mode,
             "objective_combination": model.combination,
             "objective_tolerance": model.tolerance,
-            "value_bins": int(setting_values.get("value_bins", DEFAULT_VALUE_BINS)),
+            "value_layer_bins": planning_units.value_bins,
+            "cost_risk_bins": setting_values.get("cost_risk_bins", DEFAULT_VALUE_BINS),
+            "max_strata": setting_values.get("max_strata", DEFAULT_MAX_STRATA),
             "budget": model.budget,
         },
         "planning_units": {
