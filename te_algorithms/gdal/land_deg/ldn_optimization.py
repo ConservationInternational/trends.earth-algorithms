@@ -2504,6 +2504,33 @@ def build_allocation_arrays(
     )
     running_cost = [0.0]
 
+    def pairs_of(goal: Mapping[str, Any], field: str) -> dict[tuple[int, str], float]:
+        pairs: dict[tuple[int, str], float] = {}
+        for variable_index, number in goal[field].items():
+            if number > 0:
+                variable = model.variable_records[variable_index]
+                pairs[(variable["group_index"], variable["intervention_id"])] = float(
+                    number
+                )
+        return pairs
+
+    goal_multipliers = {
+        goal["id"]: pairs_of(goal, "_multipliers")
+        for goal in (*model.goal_records, *model.objective_goals)
+    }
+    goal_coefficients = {
+        goal["id"]: pairs_of(goal, "_coefficients") for goal in model.goal_records
+    }
+
+    # Pixels counted by an at-most goal are never rounded up past the demand,
+    # so whole-pixel rounding cannot exceed a hard limit.
+    capped_pairs = {
+        pair
+        for goal in model.goal_records
+        if goal.get("direction") == "at_most"
+        for pair in goal_coefficients[goal["id"]]
+    }
+
     def unit_cost(stratum_id: int, intervention_id: str) -> float:
         return float(
             intervention_by_id[intervention_id].get("relative_cost_per_km2", 1)
@@ -2549,10 +2576,13 @@ def build_allocation_arrays(
         tolerance = 1e-9 * max(1.0, target_area)
         cost = unit_cost(stratum_id, intervention_id)
         totals = measured[pair]
+        capped = pair in capped_pairs
         for position in positions:
             area = float(flat_areas[position])
-            # A pixel short of the demand by solver noise (0.1% of it) is written.
-            if area <= remaining + max(tolerance, 1e-3 * area):
+            # A pixel short of the demand by solver noise (0.1% of it) is written,
+            # unless that could push an at-most goal over its limit.
+            slack = tolerance if capped else max(tolerance, 1e-3 * area)
+            if area <= remaining + slack:
                 used.ravel()[position] = True
                 class_raster.ravel()[position] = int(stratum["arr_class"])
                 intervention_raster.ravel()[position] = intervention_codes[
@@ -2597,24 +2627,6 @@ def build_allocation_arrays(
         carry[(group_index, intervention_id)] = fill_group(
             group_index, intervention_id, remaining
         )
-
-    def pairs_of(goal: Mapping[str, Any], field: str) -> dict[tuple[int, str], float]:
-        pairs: dict[tuple[int, str], float] = {}
-        for variable_index, number in goal[field].items():
-            if number > 0:
-                variable = model.variable_records[variable_index]
-                pairs[(variable["group_index"], variable["intervention_id"])] = float(
-                    number
-                )
-        return pairs
-
-    goal_multipliers = {
-        goal["id"]: pairs_of(goal, "_multipliers")
-        for goal in (*model.goal_records, *model.objective_goals)
-    }
-    goal_coefficients = {
-        goal["id"]: pairs_of(goal, "_coefficients") for goal in model.goal_records
-    }
 
     def goal_achieved(goal: Mapping[str, Any]) -> float:
         layer_id = goal["_value_layer_id"]

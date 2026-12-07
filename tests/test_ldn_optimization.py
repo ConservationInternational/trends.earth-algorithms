@@ -739,6 +739,31 @@ def test_writer_rounds_up_goal_unless_at_most_goal_blocks(
     assert summary["actual_cost"] == pytest.approx(expected_pixels)
 
 
+@pytest.mark.parametrize(("capped", "expected_pixels"), [(False, 3), (True, 2)])
+def test_writer_noise_round_up_never_exceeds_at_most_goal(capped, expected_pixels):
+    # A demand within 0.1% of a third pixel is solver noise and rounds up,
+    # but not when an at-most goal would then be exceeded.
+    demand = 2.9995
+    arr = np.full((1, 6), 3, dtype=np.int16)
+    areas = np.ones(arr.shape, dtype=np.float64)
+    units = build_planning_units(arr, areas, target_cells=10**9)
+    goals = [_goal(amount=demand, id="cap", direction="at_most")] if capped else []
+    model = build_model(units.strata, [_intervention()], goals or [_goal(amount=1)])
+    _, intervention_ids, _, summary = build_allocation_arrays(
+        arr,
+        np.ones(arr.shape, dtype=np.int32),
+        areas,
+        units,
+        model,
+        solve_model(model),
+        [_intervention()],
+        stratum_demands={(0, "restore"): demand},
+    )
+    assert np.count_nonzero(intervention_ids == 1) == expected_pixels
+    if capped:
+        assert summary["goals"][0]["satisfied"]
+
+
 @pytest.mark.parametrize(
     ("max_run_seconds", "cap", "expected_limit"),
     [(600, 180, 180), (100, 180, 90), (600, None, 540)],
