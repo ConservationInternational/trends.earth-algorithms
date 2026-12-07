@@ -544,7 +544,11 @@ def test_compactness_never_selects_untreated_units_or_splits_many():
     assert len(_partial_strata(units, compact.stratum_demands)) == 1
 
 
-def test_strong_compactness_trades_benefit_but_never_cost():
+@pytest.mark.parametrize(
+    ("slack_percent", "expected_boundary"),
+    [(25, 10), (50, 8)],
+)
+def test_compactness_slack_bounds_benefit_tradeoff(slack_percent, expected_boundary):
     arr = np.full((4, 4), 3, dtype=np.int16)
     checker = (np.indices(arr.shape).sum(axis=0) % 2).astype(np.float64)
     units, areas, model, result, interventions = _solved(
@@ -553,17 +557,55 @@ def test_strong_compactness_trades_benefit_but_never_cost():
     benefit = result.stages[-1]
     assert benefit["kind"] == "benefit"
     standard = improve_compactness(units, areas, model, result, interventions)
-    strong = improve_compactness(
-        units, areas, model, result, interventions, mode="strong", weight=10
-    )
-    # Stage values are minimized, so a larger value means less benefit.
-    tolerance = 1e-6 * abs(benefit["value"]) + 1e-7
-    assert standard.report["stage_values"]["weighted"] <= benefit["value"] + tolerance
     assert standard.report["model_boundary_km"]["selected"] == pytest.approx(16)
-    assert strong.report["traded_stage"] == "weighted"
-    assert strong.report["model_boundary_km"]["selected"] == pytest.approx(8)
-    assert strong.report["stage_values"]["weighted"] > benefit["value"] + tolerance
-    assert strong.report["cost"] <= result.objective_cost + 1e-6
+    assert standard.report["stage_values"]["weighted"] == pytest.approx(
+        benefit["value"]
+    )
+    compact = improve_compactness(
+        units,
+        areas,
+        model,
+        result,
+        interventions,
+        mode="slack",
+        slack_percent=slack_percent,
+    )
+    assert compact.report["model_boundary_km"]["selected"] == pytest.approx(
+        expected_boundary
+    )
+    limit = compact.report["stage_limits"][-1]
+    assert limit["name"] == "weighted"
+    assert compact.report["stage_values"]["weighted"] <= limit["maximum"] + 1e-8
+    assert compact.report["stage_values"]["cost"] <= (
+        compact.report["stage_limits"][0]["maximum"] + 1e-8
+    )
+
+
+def test_compactness_slack_can_trade_cost_for_boundary():
+    arr = np.full((4, 4), 3, dtype=np.int16)
+    areas = np.ones(arr.shape, dtype=np.float64)
+    costs = np.ones(arr.shape, dtype=np.float64)
+    costs[1:3, 1:3] = 2.0
+    units = build_planning_units(
+        arr, areas, cost_multipliers=costs, target_cells=10**9
+    )
+    interventions = [_intervention()]
+    model = build_model(units.strata, interventions, [_goal(amount=4)])
+    result = solve_model(model)
+    compact = improve_compactness(
+        units,
+        areas,
+        model,
+        result,
+        interventions,
+        mode="slack",
+        slack_percent=100,
+    )
+
+    assert compact.report["cost"] <= result.objective_cost * 2 + 1e-8
+    assert compact.report["cost"] > result.objective_cost
+    assert compact.report["model_boundary_km"]["selected"] == pytest.approx(8)
+    assert compact.report["candidate_set"] == "all_variables_with_slack"
 
 
 def test_greedy_fallback_is_deterministic_with_one_partial_unit_per_group():

@@ -1291,7 +1291,7 @@ def solve_model(
     )
 
 
-COMPACTNESS_MODES = ("off", "standard", "strong")
+COMPACTNESS_MODES = ("off", "standard", "slack")
 ADJACENCY_MODES = ("same_intervention", "any_intervention")
 # The compactness MILP gains little after a few minutes at national scale (about 0.3%
 # boundary from 120 s to 600 s for a Colombia-sized run), so it stops at whichever of
@@ -1817,7 +1817,7 @@ def improve_compactness(
     result: OptimizationResult,
     interventions: Sequence[Any],
     mode: str = "standard",
-    weight: float = 1.0,
+    slack_percent: float = 5.0,
     adjacency_mode: str = "same_intervention",
     outer_edge_factor: float = 1.0,
     max_candidates: int = 500_000,
@@ -1831,28 +1831,26 @@ def improve_compactness(
     """Choose which strata receive the LP's treated area so patches are compact.
 
     ``standard`` holds every solver stage (shortfall, cost and benefit) at its
-    solved value and minimizes boundary length. ``strong`` releases the tradeable
-    benefit stage (the weighted benefit, or the last goal of an ordered plan),
-    never cost or shortfall, and minimizes ``weight * B/B_ref - V/V_ref``
-    (boundary B and that benefit V, references from the greedy allocation and
-    the LP). Candidates are the LP's
+    solved value and minimizes boundary length. ``slack`` allows each stage to
+    deteriorate by at most ``slack_percent`` of its solved value, then minimizes
+    boundary length.     Candidates include all variables when slack is allowed, or the LP's
     variables in use plus any variable no dearer per km² than the dearest one in
-    use, or only those in use when that exceeds ``max_candidates``. A greedy
-    region-growing allocation and the tie-rule allocation are always computed;
-    the more compact of the two warm-starts highspy and is returned when the
-    MILP is skipped, fails, or is not better. The MILP stops at ``time_limit`` or once its relative gap is within
+    use in standard mode. A greedy region-growing allocation and the tie-rule
+    allocation are always computed; the more compact of the two warm-starts
+    highspy and is returned when the MILP is skipped, fails, or is not better.
+    The MILP stops at ``time_limit`` or once its relative gap is within
     ``mip_rel_gap``.
     """
     from scipy.sparse import coo_matrix, csr_matrix, hstack, vstack
 
-    if mode not in ("standard", "strong"):
+    if mode not in ("standard", "slack"):
         raise ValueError(f"Unsupported compactness mode: {mode!r}.")
     if adjacency_mode not in ADJACENCY_MODES:
         raise ValueError(f"Unsupported compactness adjacency: {adjacency_mode!r}.")
     if not 0 <= outer_edge_factor <= 1:
         raise ValueError("outer_edge_factor must be between zero and one.")
-    if weight <= 0:
-        raise ValueError("compactness weight must be positive.")
+    if not 0 <= slack_percent <= 100:
+        raise ValueError("compactness slack must be between zero and 100 percent.")
     if not 0 <= mip_rel_gap < 1:
         raise ValueError("mip_rel_gap must be at least zero and below one.")
     if result.status != "optimal":
@@ -1898,7 +1896,9 @@ def improve_compactness(
         "mode": mode,
         "adjacency": adjacency_mode,
         "outer_edge_factor": float(outer_edge_factor),
-        "weight": float(weight) if mode == "strong" else None,
+        "maximum_slack_percent": (
+            float(slack_percent) if mode == "slack" else 0.0
+        ),
         "time_limit_seconds": time_limit,
         "mip_rel_gap_target": float(mip_rel_gap),
     }
@@ -1957,16 +1957,24 @@ def improve_compactness(
     # Variables no dearer per km² than the dearest one in use can substitute at no
     # extra cost (the cost lock is enforced). Fall back to the LP support if too big.
     max_support_cost = max((float(model.cost[v]) for v in support), default=0.0)
-    extended = [
-        v
-        for v in range(x_count)
-        if v in set(support) or float(model.cost[v]) <= max_support_cost + 1e-12
-    ]
+    allow_higher_cost = mode == "slack" and slack_percent > 0
+    extended = (
+        list(range(x_count))
+        if allow_higher_cost
+        else [
+            v
+            for v in range(x_count)
+            if v in set(support)
+            or float(model.cost[v]) <= max_support_cost + 1e-12
+        ]
+    )
     pairs = candidate_pairs(extended)
-    report["candidate_set"] = "equal_or_lower_cost"
+    report["candidate_set"] = (
+        "all_variables_with_slack" if allow_higher_cost else "equal_or_lower_cost"
+    )
     if len(pairs) > max_candidates:
         pairs = candidate_pairs(support)
-        report["candidate_set"] = "lp_support"
+        report["candidate_set"] = "lp_support_candidate_limit"
     candidate_variables = sorted({v for _, v in pairs})
     for v in candidate_variables:
         group_strata.setdefault(
@@ -2105,13 +2113,25 @@ def improve_compactness(
             return max(1e-7, 1e-6 * abs(value))
 
         lock_rows = []
-        traded = None
+        stage_limits = []
         for stage in result.stages:
-            if mode == "strong" and stage.get("tradeable"):
-                traded = stage
-                continue
             value = float(stage["value"])
-            lock_rows.append((stage["vector"], -np.inf, value + tolerance(value)))
+            numerical_tolerance = tolerance(value)
+            slack_allowance = (
+                abs(value) * slack_percent / 100.0 if mode == "slack" else 0.0
+            )
+            maximum = value + numerical_tolerance + slack_allowance
+            lock_rows.append((stage["vector"], -np.inf, maximum))
+            stage_limits.append(
+                {
+                    "kind": stage["kind"],
+                    "name": stage["name"],
+                    "optimum": value,
+                    "maximum": maximum,
+                    "slack_allowance": slack_allowance,
+                }
+            )
+        report["stage_limits"] = stage_limits
         for vector, lower, upper in lock_rows:
             add_row(
                 [(col, float(vector[col])) for col in np.flatnonzero(vector)],
@@ -2159,12 +2179,6 @@ def improve_compactness(
         for k, (s, _) in enumerate(pairs):
             if a_min[s] > 0:
                 objective[u_base + k] = 4.0 / np.sqrt(a_min[s])
-        if mode == "strong":
-            boundary_ref = max(greedy_boundary, 1e-12)
-            objective *= weight / boundary_ref
-            if traded is not None and abs(float(traded["value"])) > 1e-12:
-                objective[:n_lp] += traded["vector"] / abs(float(traded["value"]))
-
         # The greedy allocation mapped onto MILP columns: a feasible warm start in
         # normal cases and the benchmark the MILP must beat.
         warm = np.zeros(n_total)
@@ -2247,14 +2261,6 @@ def improve_compactness(
         stage["name"]: float(stage["vector"][:x_count] @ group_totals)
         for stage in result.stages
     }
-    report["traded_stage"] = (
-        next(
-            (stage["name"] for stage in result.stages if stage.get("tradeable")),
-            None,
-        )
-        if mode == "strong"
-        else None
-    )
     report["elapsed_seconds"] = time.monotonic() - started
     demands: dict[tuple[int, str], float] = defaultdict(float)
     for (s, v), area in chosen.items():
@@ -3041,6 +3047,9 @@ def optimize_allocation(
             "solver_backend": setting_values.get("solver_backend", "scipy"),
             "threads": setting_values.get("threads", 0),
             "compactness": compactness,
+            "compactness_slack_percent": float(
+                setting_values.get("compactness_slack_percent", 5.0)
+            ),
             "compactness_adjacency": adjacency_mode,
             "objective_combination": model.combination,
             "objective_tolerance": model.tolerance,
@@ -3085,7 +3094,9 @@ def optimize_allocation(
             result,
             scoped_interventions,
             mode=compactness,
-            weight=float(setting_values.get("compactness_weight", 1.0)),
+            slack_percent=float(
+                setting_values.get("compactness_slack_percent", 5.0)
+            ),
             adjacency_mode=adjacency_mode,
             outer_edge_factor=float(
                 setting_values.get("compactness_outer_edge_factor", 1.0)
