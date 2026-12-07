@@ -80,6 +80,28 @@ def test_checksums_include_vrt_sources_and_geojson(tmp_path):
     assert inputs.area_checksum(geometry) == expected
 
 
+def test_checksums_ignore_statistics_sidecars_written_by_display(tmp_path):
+    raster = tmp_path / "status.tif"
+    ds = gdal.GetDriverByName("GTiff").Create(str(raster), 2, 2, 1, gdal.GDT_Int16)
+    ds.GetRasterBand(1).WriteArray(np.array([[1, 2], [3, 4]], dtype=np.int16))
+    ds = None
+    legacy = {str(raster): file_checksum(raster), f"{raster}.aux.xml": "stale"}
+    original = util.dataset_checksums(raster)
+    ds = gdal.Open(str(raster))
+    ds.GetRasterBand(1).ComputeStatistics(False)
+    ds = None
+    assert (tmp_path / "status.tif.aux.xml").exists()
+
+    current = util.dataset_checksums(raster)
+
+    assert current == original
+    assert util.checksums_match({"status": legacy}, {"status": current})
+    ds = gdal.Open(str(raster), gdal.GA_Update)
+    ds.GetRasterBand(1).WriteArray(np.array([[9, 2], [3, 4]], dtype=np.int16))
+    ds = None
+    assert not util.checksums_match(legacy, util.dataset_checksums(raster))
+
+
 def test_saved_plan_comparison_requires_matching_provenance():
     projection = dict(
         scenario_gains_km2=3,

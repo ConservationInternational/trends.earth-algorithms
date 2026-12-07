@@ -36,7 +36,7 @@ import numpy as np
 from osgeo import gdal, ogr, osr
 
 from ..progress import ProgressReporter
-from ..util import valid_raster_mask
+from ..util import checksums_match, valid_raster_mask
 from ..util_numba import calc_cell_area
 from . import config, zones
 
@@ -1931,11 +1931,13 @@ def compare_plans(params, projection):
             for key, value in checksums.items()
             if key != "jurisdictions_path"
         }
-    elif path and old_jurisdiction_checksums != jurisdiction_checksums:
+    elif path and not checksums_match(
+        old_jurisdiction_checksums, jurisdiction_checksums
+    ):
         raise ValueError(
             "Scenario comparison requires matching jurisdiction boundary checksums."
         )
-    if old_checksums != checksums:
+    if not checksums_match(old_checksums, checksums):
         raise ValueError(
             "Scenario comparison requires the same inputs: input_checksums"
         )

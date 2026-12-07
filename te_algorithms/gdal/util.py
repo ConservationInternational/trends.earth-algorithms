@@ -70,15 +70,42 @@ def geojson_bounds(geojson: dict) -> tuple[float, float, float, float]:
     )
 
 
+def _is_pam_sidecar(filename) -> bool:
+    return str(filename).lower().endswith(".aux.xml")
+
+
 def dataset_checksums(path):
-    """Return SHA-256 digests keyed by the dataset's GDAL-reported local paths."""
+    """Return SHA-256 digests keyed by the dataset's GDAL-reported local paths.
+
+    GDAL ``.aux.xml`` sidecars are excluded: GDAL and QGIS rewrite them with
+    cached statistics and histograms when a layer is merely displayed.
+    """
     dataset = gdal.OpenEx(str(path), gdal.OF_RASTER | gdal.OF_VECTOR)
     if dataset is None:
         raise ValueError(f"Cannot open spatial input: {path}")
-    files = dataset.GetFileList()
+    files = [name for name in dataset.GetFileList() or [] if not _is_pam_sidecar(name)]
     if not files:
         raise ValueError(f"Spatial input has no reproducible local files: {path}")
     return {filename: file_checksum(filename) for filename in sorted(files)}
+
+
+def _without_pam_sidecars(value):
+    if isinstance(value, dict):
+        return {
+            key: _without_pam_sidecars(item)
+            for key, item in value.items()
+            if not _is_pam_sidecar(key)
+        }
+    return value
+
+
+def checksums_match(expected, actual) -> bool:
+    """Compare (possibly nested) checksum records from ``dataset_checksums``.
+
+    Records saved before sidecars were excluded may list ``.aux.xml`` files;
+    those entries are ignored on both sides.
+    """
+    return _without_pam_sidecars(expected) == _without_pam_sidecars(actual)
 
 
 def inspect_source(path: str) -> dict:
