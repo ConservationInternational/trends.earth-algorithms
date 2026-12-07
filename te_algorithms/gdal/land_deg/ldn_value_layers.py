@@ -4,6 +4,8 @@ A value layer gives each pixel a value per hectare (for example t C/ha, or a
 unitless score), which the optimizer multiplies by pixel area. Categorical
 layers map class codes to such values. Readers align layers to the ARR grid and
 return float64 arrays with NaN where the layer has no data.
+The Trends.Earth -32768 sentinel is excluded even when GDAL nodata metadata
+is missing, before resampling and subsequent value-class binning.
 """
 
 import math
@@ -12,6 +14,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import numpy as np
 from osgeo import gdal, ogr, osr
 
+from ..util import valid_raster_mask
 from . import config, ldn_planning
 
 gdal.UseExceptions()
@@ -111,13 +114,6 @@ def land_cover_category_values(nesting, values: Mapping[Any, Any]) -> Dict[str, 
             value, f"Value for land-cover class {numeric_code}"
         )
     return result
-
-
-def _valid_values(values: np.ndarray, nodata: Optional[float]) -> np.ndarray:
-    valid = np.isfinite(values) & (values != NODATA)
-    if nodata is not None and not math.isnan(nodata):
-        valid &= values != nodata
-    return valid
 
 
 def _prepare_vector(
@@ -248,9 +244,12 @@ def read_value_layer(spec: Mapping[str, Any], reference_ds: gdal.Dataset) -> np.
             layer["band_index"],
             reference_ds,
             resample_alg=gdal.GRA_Mode if categorical else gdal.GRA_Average,
+            additional_nodata=NODATA,
         )
         raw = band.ReadAsArray().astype(np.float64)
-        valid = _valid_values(raw, band.GetNoDataValue())
+        valid = valid_raster_mask(raw, band.GetNoDataValue())
+        if not band.GetMaskFlags() & gdal.GMF_ALL_VALID:
+            valid &= band.GetMaskBand().ReadAsArray() != 0
     if categorical:
         return _apply_categories(raw, valid, layer["categories"])
     return np.where(valid, raw, np.nan)

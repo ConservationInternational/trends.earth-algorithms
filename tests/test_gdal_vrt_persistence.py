@@ -47,6 +47,25 @@ def _assert_local_dependencies(path, directory, seen=None):
             _assert_local_dependencies(dependency, directory, seen)
 
 
+def test_combined_vrt_preserves_each_bands_nodata(tmp_path):
+    sources = []
+    for index, nodata in enumerate((-32768, -9999)):
+        path = tmp_path / f"source_{index}.tif"
+        _write_raster(path, [nodata])
+        dataset = gdal.Open(str(path), gdal.GA_Update)
+        dataset.GetRasterBand(1).SetNoDataValue(nodata)
+        dataset = None
+        sources.append(path)
+
+    path = tmp_path / "combined.vrt"
+    util.combine_all_bands_into_vrt(sources, path)
+    dataset = gdal.Open(str(path))
+    for index, nodata in enumerate((-32768, -9999), start=1):
+        band = dataset.GetRasterBand(index)
+        assert band.GetNoDataValue() == nodata
+        assert np.all(band.GetMaskBand().ReadAsArray() == 0)
+
+
 def test_period_outputs_survive_temporary_cleanup_and_relocation(tmp_path, monkeypatch):
     output = tmp_path / "output"
     output.mkdir()

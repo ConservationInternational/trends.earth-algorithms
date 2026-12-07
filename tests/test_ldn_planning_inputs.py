@@ -20,6 +20,44 @@ from te_algorithms.gdal.land_deg import (
 )
 
 
+@pytest.mark.parametrize("nodata", [None, -9999])
+def test_raster_samples_and_statistics_exclude_nodata(tmp_path, nodata):
+    path = tmp_path / "values.tif"
+    dataset = gdal.GetDriverByName("GTiff").Create(str(path), 7, 1, 1, gdal.GDT_Float32)
+    band = dataset.GetRasterBand(1)
+    if nodata is not None:
+        band.SetNoDataValue(nodata)
+    band.WriteArray(
+        np.array([[-32768, np.nan if nodata is None else nodata, -5, 0, 5, 10, 99]])
+    )
+    band.CreateMaskBand(gdal.GMF_PER_DATASET)
+    band.GetMaskBand().WriteArray(
+        np.array([[255, 255, 255, 255, 255, 255, 0]], dtype=np.uint8)
+    )
+    band = dataset = None
+
+    sample = util.sampled_raster_values(str(path), 1)
+    assert sample["values"].tolist() == [-5, 0, 5, 10]
+    assert sample["sampled"] is False
+    assert util.observed_band_stats(str(path), 1) == {
+        "minimum": -5,
+        "maximum": 10,
+        "mean": 2.5,
+        "sampled": False,
+        "no_data_value": nodata,
+    }
+
+
+def test_raster_statistics_report_an_empty_valid_sample(tmp_path):
+    path = tmp_path / "nodata.tif"
+    dataset = gdal.GetDriverByName("GTiff").Create(str(path), 2, 1, 1, gdal.GDT_Int16)
+    dataset.GetRasterBand(1).Fill(-32768)
+    dataset = None
+    assert util.sampled_raster_values(str(path), 1)["values"].size == 0
+    with pytest.raises(ValueError, match="no valid values"):
+        util.observed_band_stats(str(path), 1)
+
+
 def test_checksums_include_vrt_sources_and_geojson(tmp_path):
     raster = tmp_path / "source.tif"
     vrt = tmp_path / "source.vrt"

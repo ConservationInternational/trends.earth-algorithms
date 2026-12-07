@@ -6,6 +6,7 @@ from osgeo import gdal, ogr, osr
 from te_schemas import land_cover
 
 from te_algorithms.gdal.land_deg import ldn_value_layers as values
+from te_algorithms.gdal.land_deg.ldn_optimization import quantize
 
 GT = (0.0, 1.0, 0.0, 4.0, 0.0, -1.0)
 
@@ -35,16 +36,48 @@ def _reference(tmp_path, size=4, pixel=1.0):
     return gdal.Open(_raster(tmp_path / "ref.tif", np.zeros((size, size)), gt))
 
 
-def test_density_layers_average_onto_coarser_grid_and_keep_nodata(tmp_path):
-    fine = np.arange(16, dtype=np.float32).reshape(4, 4)
-    fine[2:, 2:] = -9999
-    path = _raster(tmp_path / "soc.tif", fine, nodata=-9999)
+@pytest.mark.parametrize("nodata", [None, -9999, -32768])
+def test_density_layers_exclude_nodata_before_averaging_and_binning(tmp_path, nodata):
+    missing = -32768 if nodata is None else nodata
+    fine = np.array(
+        [
+            [missing, 10, -32768, 20],
+            [10, 10, 20, 20],
+            [30, 30, missing, missing],
+            [30, 30, missing, missing],
+        ],
+        dtype=np.float32,
+    )
+    path = _raster(tmp_path / "soc.tif", fine, nodata=nodata)
     reference = _reference(tmp_path, size=2, pixel=2.0)
     result = values.read_value_layer({"id": "soc", "path": path}, reference)
-    # Each 2x2 block averages; the all-nodata block is NaN.
-    assert result[0].tolist() == pytest.approx([2.5, 4.5])
-    assert result[1, 0] == pytest.approx(10.5)
+    assert result[0].tolist() == pytest.approx([10, 20])
+    assert result[1, 0] == pytest.approx(30)
     assert np.isnan(result[1, 1])
+    codes, representatives = quantize(result, np.isfinite(result), 2)
+    assert codes.tolist() == [[0, 1], [1, -1]]
+    assert representatives.tolist() == pytest.approx([10, 25])
+
+
+@pytest.mark.parametrize("aligned", [False, True])
+@pytest.mark.parametrize("all_masked", [False, True])
+def test_raster_masks_and_uncovered_pixels_are_nodata(tmp_path, aligned, all_masked):
+    path = _raster(tmp_path / "masked.tif", np.full((2, 2), 10))
+    dataset = gdal.Open(path, gdal.GA_Update)
+    band = dataset.GetRasterBand(1)
+    band.CreateMaskBand(gdal.GMF_PER_DATASET)
+    mask = np.zeros((2, 2), dtype=np.uint8)
+    if not all_masked:
+        mask[0, 1] = mask[1, 0] = mask[1, 1] = 255
+    band.GetMaskBand().WriteArray(mask)
+    band = dataset = None
+    reference = _reference(tmp_path, size=2 if aligned else 4)
+    result = values.read_value_layer({"id": "soc", "path": path}, reference)
+    size = 2 if aligned else 4
+    expected = np.full((size, size), np.nan)
+    if not all_masked:
+        expected[0, 1] = expected[1, 0] = expected[1, 1] = 10
+    np.testing.assert_allclose(result, expected, equal_nan=True)
 
 
 def test_categorical_layers_map_codes_and_zero_unlisted_classes(tmp_path):

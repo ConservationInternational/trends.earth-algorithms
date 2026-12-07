@@ -17,6 +17,7 @@ from ..common.band_names import (
     generate_sanitized_band_names,  # noqa: F401 - re-exported
 )
 from ..common.checksum import file_checksum
+from .land_deg.config import NODATA_VALUE
 from .util_numba import _accumulate_dicts
 
 try:
@@ -126,21 +127,44 @@ def inspect_source(path: str) -> dict:
     return info
 
 
+def valid_raster_mask(values: np.ndarray, nodata: float | None) -> np.ndarray:
+    """Exclude non-finite values, the Trends.Earth sentinel and declared nodata."""
+    valid = np.isfinite(values) & (values != NODATA_VALUE)
+    if nodata is not None:
+        valid &= values != nodata
+    return valid
+
+
+def _sampled_band_values(band: gdal.Band) -> dict:
+    xsize = min(band.XSize, STATS_SAMPLE_PIXELS)
+    ysize = min(band.YSize, STATS_SAMPLE_PIXELS)
+    values = band.ReadAsArray(buf_xsize=xsize, buf_ysize=ysize).astype(np.float64)
+    valid = valid_raster_mask(values, band.GetNoDataValue())
+    if not band.GetMaskFlags() & gdal.GMF_ALL_VALID:
+        valid &= band.GetMaskBand().ReadAsArray(buf_xsize=xsize, buf_ysize=ysize) != 0
+    return {
+        "values": values[valid],
+        "sampled": (xsize, ysize) != (band.XSize, band.YSize),
+    }
+
+
 def observed_band_stats(path: str, band_index: int) -> dict:
-    """Return GDAL approximate statistics; ``sampled`` is a size-based estimate."""
+    """Return statistics of the same valid sample used by raster histograms."""
     dataset = gdal.Open(str(path))
     if dataset is None:
         raise ValueError(f"Cannot open raster: {path}")
     band = dataset.GetRasterBand(band_index)
     if band is None:
         raise ValueError(f"Raster has no band {band_index}: {path}")
-    stats = band.ComputeStatistics(True)
-    sampled = dataset.RasterXSize * dataset.RasterYSize > STATS_SAMPLE_PIXELS**2
+    sample = _sampled_band_values(band)
+    values = sample["values"]
+    if values.size == 0:
+        raise ValueError(f"Raster band {band_index} has no valid values in its sample.")
     return {
-        "minimum": stats[0],
-        "maximum": stats[1],
-        "mean": stats[2],
-        "sampled": sampled,
+        "minimum": float(values.min()),
+        "maximum": float(values.max()),
+        "mean": float(values.mean()),
+        "sampled": sample["sampled"],
         "no_data_value": band.GetNoDataValue(),
     }
 
@@ -178,23 +202,14 @@ def observed_field_stats(path: str, field: str) -> dict:
 
 
 def sampled_raster_values(path: str, band_index: int) -> dict:
-    """Return finite non-nodata values from a raster resampled to at most 512x512."""
+    """Sample at most 512x512 pixels, excluding sentinel, declared and masked nodata."""
     dataset = gdal.Open(str(path))
     if dataset is None:
         raise ValueError(f"Cannot open raster: {path}")
     band = dataset.GetRasterBand(band_index)
     if band is None:
         raise ValueError(f"Raster has no band {band_index}: {path}")
-    xsize = min(dataset.RasterXSize, STATS_SAMPLE_PIXELS)
-    ysize = min(dataset.RasterYSize, STATS_SAMPLE_PIXELS)
-    sampled = (xsize, ysize) != (dataset.RasterXSize, dataset.RasterYSize)
-    values = band.ReadAsArray(buf_xsize=xsize, buf_ysize=ysize).astype(np.float64)
-    nodata = band.GetNoDataValue()
-    del dataset
-    flat = values[np.isfinite(values)]
-    if nodata is not None:
-        flat = flat[flat != nodata]
-    return {"values": flat, "sampled": sampled}
+    return _sampled_band_values(band)
 
 
 def sampled_field_values(path: str, field: str) -> dict:
@@ -534,6 +549,9 @@ def combine_all_bands_into_vrt(
             out_ds.AddBand(this_dt)
             # The new band will always be last band in out_ds
             band = out_ds.GetRasterBand(out_ds.RasterCount)
+            nodata = this_band.GetNoDataValue()
+            if nodata is not None:
+                band.SetNoDataValue(nodata)
             out_band_index = out_ds.RasterCount - 1  # 0-based index of this band
             if band_names and out_band_index < len(band_names):
                 band.SetDescription(band_names[out_band_index])

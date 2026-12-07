@@ -36,6 +36,7 @@ import numpy as np
 from osgeo import gdal, ogr, osr
 
 from ..progress import ProgressReporter
+from ..util import valid_raster_mask
 from ..util_numba import calc_cell_area
 from . import config, zones
 
@@ -307,14 +308,15 @@ def _open_band(path: str, band_index: int = 1) -> Tuple[gdal.Dataset, gdal.Band]
 
 def _band_has_valid_values(band: gdal.Band) -> bool:
     nodata = band.GetNoDataValue()
+    mask = None if band.GetMaskFlags() & gdal.GMF_ALL_VALID else band.GetMaskBand()
     for y_off in range(0, band.YSize, BLOCK_SIZE):
         y_size = min(BLOCK_SIZE, band.YSize - y_off)
         values = band.ReadAsArray(0, y_off, band.XSize, y_size)
         if values is None:
             continue
-        valid = np.isfinite(values) & (values != int(config.NODATA_VALUE))
-        if nodata is not None:
-            valid &= values != nodata
+        valid = valid_raster_mask(values, nodata)
+        if mask is not None:
+            valid &= mask.ReadAsArray(0, y_off, band.XSize, y_size) != 0
         if np.any(valid):
             return True
     return False
@@ -356,8 +358,13 @@ def _aligned_band(
     band_index: int,
     reference_ds: gdal.Dataset,
     resample_alg: int = gdal.GRA_NearestNeighbour,
+    additional_nodata: float | None = None,
 ) -> Tuple[gdal.Dataset, gdal.Band]:
-    """Open or warp a band onto the exact reference raster grid."""
+    """Open or warp a band onto the exact reference raster grid.
+
+    With ``additional_nodata``, exclude that value as well as the source mask
+    before resampling, returning warped values as float64 with NaN nodata.
+    """
     source_ds, source_band = _open_band(path, band_index)
     if (
         source_ds.RasterXSize == reference_ds.RasterXSize
@@ -379,7 +386,20 @@ def _aligned_band(
         gt[0] + gt[1] * reference_ds.RasterXSize,
         gt[3],
     )
-    selected_band = gdal.Translate("", path, format="VRT", bandList=[band_index])
+    selection_options: dict[str, Any] = {"bandList": [band_index]}
+    warp_options: dict[str, Any] = {}
+    if additional_nodata is not None:
+        # Alpha retains declared/masked nodata while the data band masks the sentinel.
+        selection_options.update(
+            bandList=[band_index, f"mask,{band_index}"],
+            maskBand="none",
+            outputType=gdal.GDT_Float64,
+            noData=additional_nodata,
+        )
+        warp_options.update(
+            srcAlpha=True, outputType=gdal.GDT_Float64, dstNodata=float("nan")
+        )
+    selected_band = gdal.Translate("", path, format="VRT", **selection_options)
     if selected_band is None:
         raise RuntimeError(f"Could not select band {band_index} from {path}.")
     warped = gdal.Warp(
@@ -392,6 +412,7 @@ def _aligned_band(
         outputBoundsSRS=reference_ds.GetProjection(),
         dstSRS=reference_ds.GetProjection(),
         resampleAlg=resample_alg,
+        **warp_options,
     )
     del selected_band
     if warped is None:
