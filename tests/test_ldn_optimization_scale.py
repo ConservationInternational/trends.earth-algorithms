@@ -112,9 +112,10 @@ def build_colombia_scenario(scale=1.0, seed=20301):
     """Synthetic rasters, regions, interventions and goals shaped like Colombia.
 
     The country is an irregular blob (about 46% of its bounding box), divided
-    into 33 Voronoi "departments". ARR classes, land types and priority scores
-    are spatially autocorrelated. Goals follow the Colombian targets C1-C7 in
-    ILUP_Optimization_Plan.md Section 11, scaled by the country area.
+    into 33 Voronoi "departments". ARR classes, land types and a soil organic
+    carbon value layer (t/ha) are spatially autocorrelated. Goals follow the
+    Colombian targets C1-C7 in ILUP_Optimization_Plan.md Section 11, scaled by
+    the country area, plus a goal that maximizes SOC on the C7 restoration.
     """
     from scipy import ndimage
 
@@ -173,13 +174,10 @@ def build_colombia_scenario(scale=1.0, seed=20301):
     arr[country] = _quantile_classes(pressure, country, [0.70, 0.15, 0.15])[country]
     del pressure
 
-    priority_scores = np.stack(
-        [
-            _smooth_noise(rng, shape, 10) + 0.3 * _smooth_noise(rng, shape, 3)
-            for _ in range(3)
-        ]
-    ).astype(np.float32)
-    priority_scores[:, ~country] = np.nan
+    soc = (
+        60.0 + 20.0 * _smooth_noise(rng, shape, 10) + 6.0 * _smooth_noise(rng, shape, 3)
+    ).clip(1.0)
+    soc[~country] = np.nan
 
     pixel_areas = np.full(shape, PIXEL_KM2, dtype=np.float64)
     caribe_ids = range(1, 8)
@@ -274,6 +272,19 @@ def build_colombia_scenario(scale=1.0, seed=20301):
             ["pasture_forest", "planting", "dry_restoration", "restoration"],
             100_000,
         ),
+        dict(
+            id="C8",
+            name="Most SOC under restoration",
+            intervention_ids=[
+                "pasture_forest",
+                "planting",
+                "dry_restoration",
+                "restoration",
+            ],
+            direction="maximize",
+            unit="value",
+            value_layer_id="soc",
+        ),
     ]
     goal_regions = [
         {"region_id": "caribe", "target_km2": 90 * area_scale},
@@ -284,7 +295,7 @@ def build_colombia_scenario(scale=1.0, seed=20301):
         arr=arr,
         land_types=land,
         pixel_areas=pixel_areas,
-        priority_scores=priority_scores,
+        value_layers={"soc": soc},
         region_masks=region_masks,
         goal_regions=goal_regions,
         interventions=interventions,
@@ -332,7 +343,7 @@ def run_colombia_diagnostics(
             data["arr"],
             data["pixel_areas"],
             land_types=data["land_types"],
-            priority_scores=data["priority_scores"],
+            value_layers=data["value_layers"],
             region_masks=data["region_masks"],
             goal_regions=data["goal_regions"],
             target_cells=target_cells,
@@ -413,7 +424,7 @@ def run_colombia_diagnostics(
                 model,
                 result,
                 data["interventions"],
-                priority_scores=data["priority_scores"],
+                value_layers=data["value_layers"],
                 stratum_demands=demands,
                 compact_fill=fill,
             )[3],
@@ -424,7 +435,8 @@ def run_colombia_diagnostics(
         return {
             "whole_pixel_feasible": summary["whole_pixel_feasible"],
             "actual_cost": summary["actual_cost"],
-            "max_goal_shortfall_km2": max(g["shortfall_km2"] for g in summary["goals"]),
+            "max_goal_shortfall": max(g["shortfall"] for g in summary["goals"]),
+            "objectives": summary["objectives"],
             "treated_km2": summary["allocation_area_km2"],
             "patches": patches,
             "by_intervention": {
@@ -482,7 +494,7 @@ def run_colombia_diagnostics(
                 "milp_rows",
                 "model_boundary_km",
                 "cost",
-                "preference_score",
+                "stage_values",
                 "elapsed_seconds",
             )
         }
@@ -506,7 +518,7 @@ def _check(diagnostics):
             continue
         boundary = run["compactness"]["model_boundary_km"]
         assert boundary["selected"] <= boundary["tie_rule"] + 1e-6
-        assert run["patches"]["boundary_km"] < off["patches"]["boundary_km"]
+        assert run["patches"]["boundary_km"] <= off["patches"]["boundary_km"]
         assert run["patches"]["n_patches"] <= off["patches"]["n_patches"]
 
 

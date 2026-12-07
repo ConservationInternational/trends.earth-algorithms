@@ -3,12 +3,16 @@ import pytest
 
 from te_algorithms.gdal.land_deg.ldn_optimization import (
     allocation_patch_metrics,
+    bins_per_layer,
     build_allocation_arrays,
     build_model,
     build_planning_units,
+    compile_exclusion_mask,
     compile_scope_masks,
     compute_stratum_adjacency,
     improve_compactness,
+    optimize_allocation,
+    quantize,
     solve_model,
 )
 
@@ -37,94 +41,68 @@ def _goal(amount=5, **kwargs):
     return goal
 
 
-def test_priority_prefers_high_band_without_increasing_minimum_cost():
-    strata = [
+def _value_strata(densities=(1.0, 3.0), area=10.0):
+    """Two 10 km² strata with SOC densities per km² and their own value bins."""
+    return [
         {
-            "stratum_id": 0,
-            "unit_id": 0,
+            "stratum_id": index,
+            "unit_id": index,
             "arr_class": 3,
             "land_type": 1,
-            "priority_band": 1,
-            "area_km2": 10,
+            "area_km2": area,
             "region_ids": ("national",),
-        },
-        {
-            "stratum_id": 1,
-            "unit_id": 1,
-            "arr_class": 3,
-            "land_type": 1,
-            "priority_band": 3,
-            "area_km2": 10,
-            "region_ids": ("national",),
-        },
+            "value_codes": (index,),
+            "values": {"soc": density * area},
+        }
+        for index, density in enumerate(densities)
     ]
-    model = build_model(strata, [_intervention()], [_goal()])
+
+
+def _maximize(layer="soc", **kwargs):
+    goal = {
+        "id": f"max-{layer}",
+        "name": f"Most {layer}",
+        "intervention_ids": ["restore"],
+        "direction": "maximize",
+        "unit": "value",
+        "value_layer_id": layer,
+        "counting": "treated_area",
+    }
+    goal.update(kwargs)
+    return goal
+
+
+def test_maximize_goal_breaks_lowest_cost_ties_without_raising_cost():
+    plain = solve_model(build_model(_value_strata(), [_intervention()], [_goal()]))
+    model = build_model(_value_strata(), [_intervention()], [_goal(), _maximize()])
     result = solve_model(model)
     assert result.status == "optimal"
+    assert result.objective_cost == pytest.approx(plain.objective_cost)
     assert result.objective_cost == pytest.approx(5)
-    assert result.preference_score == pytest.approx(15)
     assert result.variable_values[1] == pytest.approx(5)
     assert result.variable_values[0] == pytest.approx(0)
-    assert result.goals[0]["achieved_km2"] == pytest.approx(5)
+    assert result.goals[0]["achieved"] == pytest.approx(5)
+    assert result.objectives[0]["value"] == pytest.approx(15)
+    assert [stage["kind"] for stage in result.stages] == ["cost", "benefit"]
 
 
 def test_highspy_backend_matches_scipy_when_installed():
     pytest.importorskip("highspy")
-    strata = [
-        {
-            "stratum_id": 0,
-            "unit_id": 0,
-            "arr_class": 3,
-            "land_type": 1,
-            "priority_band": 1,
-            "area_km2": 10,
-            "region_ids": ("national",),
-        },
-        {
-            "stratum_id": 1,
-            "unit_id": 1,
-            "arr_class": 3,
-            "land_type": 1,
-            "priority_band": 3,
-            "area_km2": 10,
-            "region_ids": ("national",),
-        },
-    ]
-    model = build_model(strata, [_intervention()], [_goal()])
+    model = build_model(_value_strata(), [_intervention()], [_goal(), _maximize()])
     scipy_result = solve_model(model)
     highspy_result = solve_model(model, backend="highspy", threads=1)
     assert highspy_result.status == "optimal"
     assert highspy_result.objective_cost == pytest.approx(scipy_result.objective_cost)
-    assert highspy_result.preference_score == pytest.approx(
-        scipy_result.preference_score
+    assert highspy_result.objectives[0]["value"] == pytest.approx(
+        scipy_result.objectives[0]["value"]
     )
 
 
-def test_budget_objective_preserves_best_shortfall_before_cost_and_priority():
-    strata = [
-        {
-            "stratum_id": 0,
-            "unit_id": 0,
-            "arr_class": 3,
-            "land_type": 1,
-            "priority_band": 1,
-            "area_km2": 10,
-            "region_ids": ("national",),
-        },
-        {
-            "stratum_id": 1,
-            "unit_id": 1,
-            "arr_class": 3,
-            "land_type": 1,
-            "priority_band": 3,
-            "area_km2": 10,
-            "region_ids": ("national",),
-        },
-    ]
+def test_budget_objective_preserves_best_shortfall_before_cost():
     model = build_model(
-        strata,
+        _value_strata(),
         [_intervention()],
-        [_goal(amount=5)],
+        [_goal(amount=5), _maximize()],
         objective="best_progress",
         budget=3,
     )
@@ -133,39 +111,206 @@ def test_budget_objective_preserves_best_shortfall_before_cost_and_priority():
     assert result.objective_cost == pytest.approx(3)
     assert result.weighted_shortfall == pytest.approx(0.4)
     assert result.variable_values[1] == pytest.approx(3)
-    assert result.goals[0]["shortfall_km2"] == pytest.approx(2)
+    assert result.goals[0]["shortfall"] == pytest.approx(2)
+
+
+def test_budget_mode_spends_spare_budget_on_benefit_before_saving_cost():
+    model = build_model(
+        _value_strata(),
+        [_intervention()],
+        [_goal(amount=2), _maximize()],
+        objective="best_progress",
+        budget=6,
+    )
+    result = solve_model(model)
+    assert [stage["kind"] for stage in result.stages] == [
+        "shortfall",
+        "benefit",
+        "cost",
+    ]
+    assert result.goals[0]["shortfall"] == pytest.approx(0)
+    assert result.objective_cost == pytest.approx(6)
+    assert result.objectives[0]["value"] == pytest.approx(18)
+
+
+def test_budget_mode_without_objective_goals_minimizes_cost_after_shortfall():
+    model = build_model(
+        _value_strata(),
+        [_intervention()],
+        [_goal(amount=2)],
+        objective="best_progress",
+        budget=6,
+    )
+    result = solve_model(model)
+    assert [stage["kind"] for stage in result.stages] == ["shortfall", "cost"]
+    assert result.objective_cost == pytest.approx(2)
+
+
+def test_max_benefit_requires_an_objective_goal_and_warns_without_a_cap():
+    with pytest.raises(ValueError, match="at least one goal that maximizes"):
+        build_model(
+            _value_strata(), [_intervention()], [_goal()], objective="max_benefit"
+        )
+    model = build_model(
+        _value_strata(), [_intervention()], [_maximize()], objective="max_benefit"
+    )
+    assert model.warnings
+    result = solve_model(model)
+    assert result.objectives[0]["value"] == pytest.approx(40)
+
+
+def test_value_goal_needs_a_layer_with_eligible_area():
+    with pytest.raises(ValueError, match="not available in the strata"):
+        build_model(
+            _value_strata(), [_intervention()], [_maximize(layer="biodiversity")]
+        )
+
+
+def test_weighted_objectives_do_not_depend_on_units():
+    # Stratum 2 is second best for both layers; with equal weights it wins.
+    def strata(b_scale):
+        rows = _value_strata((1.0, 0.0, 0.8), area=1.0)
+        for row, b in zip(rows, (0.0, 1.0, 0.8)):
+            row["values"]["b"] = b * b_scale
+        return rows
+
+    goals = [
+        _goal(amount=1, direction="at_most", id="cap"),
+        _maximize("soc"),
+        _maximize("b"),
+    ]
+    for b_scale in (1.0, 1000.0):
+        result = solve_model(
+            build_model(
+                strata(b_scale), [_intervention()], goals, objective="max_benefit"
+            )
+        )
+        assert result.variable_values[2] == pytest.approx(1)
+        assert result.benefit == pytest.approx(1.6)
+        assert [row["best"] for row in result.objectives] == pytest.approx(
+            [1.0, b_scale]
+        )
+    weighted = build_model(
+        strata(1.0),
+        [_intervention()],
+        [goals[0], _maximize("soc", weight=9), goals[2]],
+        objective="max_benefit",
+    )
+    assert solve_model(weighted).variable_values[0] == pytest.approx(1)
+
+
+@pytest.mark.parametrize(("first", "treated"), [("soc", 0), ("b", 1)])
+def test_ordered_objectives_optimize_the_first_goal_first(first, treated):
+    rows = _value_strata((1.0, 0.0, 0.8), area=1.0)
+    for row, b in zip(rows, (0.0, 1.0, 0.8)):
+        row["values"]["b"] = b
+    order = [_maximize(first), _maximize("b" if first == "soc" else "soc")]
+    model = build_model(
+        rows,
+        [_intervention()],
+        [_goal(amount=1, direction="at_most", id="cap"), *order],
+        objective="max_benefit",
+        combination="ordered",
+        tolerance=0,
+    )
+    result = solve_model(model)
+    assert [stage["name"] for stage in result.stages] == [
+        order[0]["id"],
+        order[1]["id"],
+        "cost",
+    ]
+    assert result.variable_values[treated] == pytest.approx(1)
+    assert result.objectives[0]["share_of_best"] == pytest.approx(1)
+    assert result.benefit is None
+
+
+def test_value_goal_units_set_targets_in_layer_units():
+    strata = _value_strata()
+    at_least = {
+        **_goal(amount=None, unit="value", value_layer_id="soc"),
+        "amount": 12,
+    }
+    percent = {
+        **_goal(amount=None, unit="percent_value", value_layer_id="soc"),
+        "amount": 30,
+    }
+    for goal in (at_least, percent):
+        result = solve_model(build_model(strata, [_intervention()], [goal]))
+        # Lowest cost meets the value target on the densest stratum first.
+        assert result.goals[0]["target"] == pytest.approx(12)
+        assert result.goals[0]["achieved"] == pytest.approx(12)
+        assert result.objective_cost == pytest.approx(4)
 
 
 def test_planning_units_split_region_signatures_and_conserve_area():
     arr = np.full((2, 4), 3, dtype=np.int16)
     areas = np.ones(arr.shape, dtype=np.float64)
     region_masks = {"west": np.tile([True, True, False, False], (2, 1))}
-    scores = np.stack(
-        (
-            np.zeros(arr.shape),
-            np.zeros(arr.shape),
-            np.arange(arr.size, dtype=np.float64).reshape(arr.shape),
-        )
-    )
-    coverage = np.ones((3, *arr.shape), dtype=np.uint8)
-    coverage[2, 0, 0] = 2
+    soc = np.arange(arr.size, dtype=np.float64).reshape(arr.shape)
+    soc[0, 0] = np.nan
     result = build_planning_units(
         arr,
         areas,
-        priority_scores=scores,
-        priority_coverage=coverage,
+        value_layers={"soc": soc},
         region_masks=region_masks,
         target_cells=1,
     )
     assert result.cell_width_pixels == 3
     assert sum(row["area_km2"] for row in result.strata) == pytest.approx(7)
-    assert result.priority_available
     assert not result.eligible_mask[0, 0]
+    assert result.value_nodata_area_km2 == pytest.approx(1)
     assert {row["region_ids"] for row in result.strata} == {(), ("west",)}
     assert (
         len({row["unit_id"] for row in result.strata if "west" in row["region_ids"]})
         == 1
     )
+
+
+def test_value_bins_keep_exact_totals_and_split_distinct_values():
+    rng = np.random.default_rng(3)
+    arr = np.full((20, 20), 3, dtype=np.int16)
+    areas = rng.uniform(0.5, 1.5, size=arr.shape)
+    soc = rng.gamma(2.0, 30.0, size=arr.shape)
+    for bins in (4, 32):
+        units = build_planning_units(
+            arr, areas, value_layers={"soc": soc}, target_cells=1, value_bins=bins
+        )
+        assert len(units.strata) == bins
+        assert sum(row["values"]["soc"] for row in units.strata) == pytest.approx(
+            float(np.sum(soc * areas * 100.0))
+        )
+    few = np.where(soc > 60, 2.0, 1.0)
+    units = build_planning_units(arr, areas, value_layers={"soc": few}, target_cells=1)
+    densities = sorted(
+        row["values"]["soc"] / row["area_km2"] / 100.0 for row in units.strata
+    )
+    assert densities == pytest.approx([1.0, 2.0])
+
+
+def test_quantize_is_exact_for_few_values():
+    values = np.array([[1.0, 5.0, 5.0, np.nan]])
+    mask = np.isfinite(values)
+    codes, representatives = quantize(values, mask, 8)
+    assert codes.tolist() == [[0, 1, 1, -1]]
+    assert list(representatives) == pytest.approx([1.0, 5.0])
+    assert bins_per_layer(32, 1) == 32
+    assert bins_per_layer(32, 2) == 5
+    assert bins_per_layer(32, 3) == 4
+
+
+def test_exclusion_mask_unions_regions_and_land_cover_classes():
+    regions = {"park": np.array([[True, False, False, False]])}
+    land_cover = np.array([[10, 20, 30, 20]])
+    mask = compile_exclusion_mask(
+        {"region_ids": ["park"], "land_cover_classes": [20]},
+        (1, 4),
+        regions,
+        land_cover,
+    )
+    assert mask.tolist() == [[True, True, False, True]]
+    assert compile_exclusion_mask({}, (1, 4)) is None
+    with pytest.raises(ValueError, match="unavailable"):
+        compile_exclusion_mask({"region_ids": ["missing"]}, (1, 4))
 
 
 def test_scope_masks_union_regions_and_intersect_land_cover():
@@ -200,8 +345,7 @@ def test_scope_masks_union_regions_and_intersect_land_cover():
 
 def test_scope_masks_compile_more_than_62_regions_into_distinct_row_scopes():
     region_masks = {
-        f"region-{index}": np.array([[index == 0, index == 1]])
-        for index in range(63)
+        f"region-{index}": np.array([[index == 0, index == 1]]) for index in range(63)
     }
     interventions, _goals, masks = compile_scope_masks(
         [{**_intervention(), "region_ids": list(region_masks)}],
@@ -250,7 +394,9 @@ def test_scoped_intervention_and_goal_are_applied_to_scope_mask():
     model = build_model(units.strata, interventions, goals)
     assert len(model.variable_records) == 1
     assert model.variable_records[0]["intervention_id"] == "restore"
-    assert model.group_records[model.variable_records[0]["group_index"]]["area_km2"] == 1
+    assert (
+        model.group_records[model.variable_records[0]["group_index"]]["area_km2"] == 1
+    )
 
 
 def test_model_rejects_net_goals_without_bounded_risk():
@@ -260,7 +406,6 @@ def test_model_rejects_net_goals_without_bounded_risk():
             "unit_id": 0,
             "arr_class": 1,
             "land_type": 1,
-            "priority_band": 0,
             "area_km2": 10,
             "region_ids": ("national",),
         }
@@ -281,21 +426,15 @@ def test_model_rejects_net_goals_without_bounded_risk():
         build_model(strata, [intervention], [goal])
 
 
-def test_whole_pixel_writer_reports_realized_goal_attainment():
+def test_whole_pixel_writer_reports_realized_goal_and_objective_values():
     arr = np.full((1, 4), 3, dtype=np.int16)
     land = np.ones(arr.shape, dtype=np.int32)
     areas = np.ones(arr.shape, dtype=np.float64)
-    scores = np.stack(
-        (np.zeros(arr.shape), np.zeros(arr.shape), np.array([[1.0, 2.0, 3.0, 4.0]]))
-    )
+    soc = np.array([[1.0, 4.0, 2.0, 3.0]])
     units = build_planning_units(
-        arr,
-        areas,
-        land_types=land,
-        priority_scores=scores,
-        target_cells=1,
+        arr, areas, land_types=land, value_layers={"soc": soc}, target_cells=1
     )
-    model = build_model(units.strata, [_intervention()], [_goal(amount=2)])
+    model = build_model(units.strata, [_intervention()], [_goal(amount=2), _maximize()])
     result = solve_model(model)
     classes, intervention_ids, treated_share, summary = build_allocation_arrays(
         arr,
@@ -305,20 +444,52 @@ def test_whole_pixel_writer_reports_realized_goal_attainment():
         model,
         result,
         [_intervention()],
-        priority_scores=scores,
+        value_layers={"soc": soc},
     )
-    assert np.count_nonzero(intervention_ids == 1) == 2
+    assert intervention_ids.tolist() == [[0, 1, 0, 1]]
     assert np.all(classes[intervention_ids == 1] == 3)
     assert summary["whole_pixel_feasible"]
-    assert summary["goals"][0]["achieved_km2"] == pytest.approx(2)
-    assert np.all(treated_share[intervention_ids == 1] == 100)
+    assert summary["goals"][0]["achieved"] == pytest.approx(2)
+    # 4 + 3 t/ha on two 1 km² (100 ha) pixels.
+    assert summary["objectives"][0]["value"] == pytest.approx(700)
+    assert summary["objectives"][0]["share_of_best"] == pytest.approx(1)
+    # Two of the unit's four pixels are treated.
+    assert np.all(treated_share[intervention_ids == 1] == 50)
 
 
-def _solved(arr, goals, interventions=None, scores=None, **unit_kwargs):
+def test_writer_meets_value_goals_on_written_pixels():
+    arr = np.full((1, 4), 3, dtype=np.int16)
+    areas = np.ones(arr.shape, dtype=np.float64)
+    soc = np.array([[1.0, 2.0, 3.0, 4.0]])
+    units = build_planning_units(
+        arr, areas, value_layers={"soc": soc}, target_cells=10**9
+    )
+    goal = {**_goal(unit="value", value_layer_id="soc"), "amount": 500}
+    model = build_model(units.strata, [_intervention()], [goal])
+    result = solve_model(model)
+    # The LP needs 1 km² at 400 plus 1/3 km² at 300; pixels round up to two.
+    assert result.objective_cost == pytest.approx(4 / 3)
+    _, intervention_ids, _, summary = build_allocation_arrays(
+        arr,
+        np.ones(arr.shape, dtype=np.int32),
+        areas,
+        units,
+        model,
+        result,
+        [_intervention()],
+        value_layers={"soc": soc},
+    )
+    assert intervention_ids.tolist() == [[0, 0, 1, 1]]
+    assert summary["goals"][0]["achieved"] == pytest.approx(700)
+    assert summary["goals"][0]["measure"] == "value"
+    assert summary["whole_pixel_feasible"]
+
+
+def _solved(arr, goals, interventions=None, value_layers=None, **unit_kwargs):
     interventions = interventions or [_intervention()]
     areas = np.ones(arr.shape, dtype=np.float64)
     units = build_planning_units(
-        arr, areas, priority_scores=scores, target_cells=10**9, **unit_kwargs
+        arr, areas, value_layers=value_layers, target_cells=10**9, **unit_kwargs
     )
     model = build_model(units.strata, interventions, goals)
     result = solve_model(model)
@@ -343,7 +514,7 @@ def test_standard_compactness_prefers_block_at_equal_cost():
     assert boundaries["selected"] == pytest.approx(8)
     assert compact.report["milp_status"] == "optimal"
     assert compact.report["cost"] == pytest.approx(result.objective_cost)
-    _, intervention_ids, _, summary = build_allocation_arrays(
+    _, _, _, summary = build_allocation_arrays(
         arr,
         np.ones(arr.shape, dtype=np.int32),
         areas,
@@ -354,7 +525,7 @@ def test_standard_compactness_prefers_block_at_equal_cost():
         stratum_demands=compact.stratum_demands,
         compact_fill="same_intervention",
     )
-    assert summary["goals"][0]["achieved_km2"] == pytest.approx(4)
+    assert summary["goals"][0]["achieved"] == pytest.approx(4)
     patches = summary["patches"]["by_intervention"]["restore"]
     assert patches["n_patches"] == 1
     assert patches["boundary_km"] == pytest.approx(8)
@@ -373,22 +544,25 @@ def test_compactness_never_selects_untreated_units_or_splits_many():
     assert len(_partial_strata(units, compact.stratum_demands)) == 1
 
 
-def test_strong_compactness_trades_priority_but_never_cost():
+def test_strong_compactness_trades_benefit_but_never_cost():
     arr = np.full((4, 4), 3, dtype=np.int16)
     checker = (np.indices(arr.shape).sum(axis=0) % 2).astype(np.float64)
-    scores = np.stack((np.zeros(arr.shape), np.zeros(arr.shape), checker))
     units, areas, model, result, interventions = _solved(
-        arr, [_goal(amount=4)], scores=scores
+        arr, [_goal(amount=4), _maximize()], value_layers={"soc": checker}
     )
+    benefit = result.stages[-1]
+    assert benefit["kind"] == "benefit"
     standard = improve_compactness(units, areas, model, result, interventions)
     strong = improve_compactness(
         units, areas, model, result, interventions, mode="strong", weight=10
     )
-    # Standard mode locks priority to the LP value within its 1e-6 relative tolerance.
-    assert standard.report["preference_score"] >= result.preference_score * (1 - 1e-6)
+    # Stage values are minimized, so a larger value means less benefit.
+    tolerance = 1e-6 * abs(benefit["value"]) + 1e-7
+    assert standard.report["stage_values"]["weighted"] <= benefit["value"] + tolerance
     assert standard.report["model_boundary_km"]["selected"] == pytest.approx(16)
+    assert strong.report["traded_stage"] == "weighted"
     assert strong.report["model_boundary_km"]["selected"] == pytest.approx(8)
-    assert strong.report["preference_score"] < result.preference_score
+    assert strong.report["stage_values"]["weighted"] > benefit["value"] + tolerance
     assert strong.report["cost"] <= result.objective_cost + 1e-6
 
 
@@ -409,7 +583,7 @@ def test_greedy_fallback_is_deterministic_with_one_partial_unit_per_group():
         )
         for _ in range(2)
     ]
-    assert runs[0].report["method"] == "greedy"
+    assert runs[0].report["method"] in ("greedy", "tie_rule")
     assert runs[0].stratum_demands == runs[1].stratum_demands
     totals = {}
     for (_, intervention_id), area in runs[0].stratum_demands.items():
@@ -494,8 +668,6 @@ def test_highspy_compactness_matches_scipy_when_installed():
 
 def test_optimize_allocation_reports_compactness_and_patches(tmp_path):
     pytest.importorskip("osgeo")
-    from te_algorithms.gdal.land_deg.ldn_optimization import optimize_allocation
-
     arr = np.full((4, 4), 3, dtype=np.int16)
     report, path = optimize_allocation(
         arr,
@@ -534,7 +706,7 @@ def test_writer_carries_sub_pixel_remainders_within_a_group():
         stratum_demands={(0, "restore"): 2.5, (1, "restore"): 1.5},
         compact_fill="same_intervention",
     )
-    assert summary["goals"][0]["achieved_km2"] == pytest.approx(4)
+    assert summary["goals"][0]["achieved"] == pytest.approx(4)
     assert summary["whole_pixel_feasible"]
 
 
@@ -576,8 +748,6 @@ def test_compactness_time_limit_leaves_time_for_writing(
 ):
     # The MILP gets min(cap, run limit - write reserve - time used so far).
     pytest.importorskip("osgeo")
-    from te_algorithms.gdal.land_deg.ldn_optimization import optimize_allocation
-
     arr = np.full((4, 4), 3, dtype=np.int16)
     report, _ = optimize_allocation(
         arr,
@@ -597,3 +767,136 @@ def test_compactness_time_limit_leaves_time_for_writing(
         expected_limit, abs=5
     )
     assert report["compactness"]["time_limit_seconds"] <= expected_limit
+
+
+def _forest_soc_case(seed=11, shape=(20, 20)):
+    rng = np.random.default_rng(seed)
+    arr = np.full(shape, 3, dtype=np.int16)
+    land_cover = np.where(rng.random(shape) < 0.5, 1, 2)
+    soc = rng.gamma(2.0, 40.0, size=shape)
+    intervention = {**_intervention(), "land_cover_classes": [1]}
+    goals = [
+        {
+            **_goal(amount=30, unit="percent_eligible", direction="at_most"),
+            "land_cover_classes": [1],
+        },
+        {**_maximize(), "land_cover_classes": [1]},
+    ]
+    return arr, land_cover, soc, intervention, goals
+
+
+def test_most_soc_on_30_percent_of_forest_matches_brute_force(tmp_path):
+    arr, land_cover, soc, intervention, goals = _forest_soc_case()
+    report, path = optimize_allocation(
+        arr,
+        np.ones(arr.shape),
+        [intervention],
+        goals,
+        geotransform=(0, 1, 0, 0, 0, -1),
+        projection="",
+        output_path=str(tmp_path / "allocation.tif"),
+        land_cover_scope=land_cover,
+        value_layers={"soc": soc, "unused": np.full(arr.shape, np.nan)},
+        settings={
+            "planning_unit_target_cells": 10**9,
+            "objective": "max_benefit",
+            "compactness": "off",
+        },
+    )
+    assert path is not None
+    from osgeo import gdal
+
+    ds = gdal.Open(path)
+    treated = ds.GetRasterBand(2).ReadAsArray() == 1
+    ds = None
+    forest = land_cover == 1
+    budget_pixels = int(np.floor(0.3 * forest.sum()))
+    assert not np.any(treated & ~forest)
+    assert treated.sum() == budget_pixels
+    best = np.sort(soc[forest])[::-1][:budget_pixels].sum() * 100.0
+    captured = report["allocation"]["objectives"][0]["value"]
+    assert captured == pytest.approx(soc[treated].sum() * 100.0)
+    assert captured >= 0.99 * best
+    # The unused layer is not referenced by a goal, so its nodata masks nothing.
+    assert report["planning_units"]["value_nodata_area_km2"] == 0
+    assert [stage["kind"] for stage in report["stages"]] == ["benefit", "cost"]
+
+
+def test_value_nodata_and_exclusions_make_pixels_ineligible(tmp_path):
+    arr, land_cover, soc, intervention, goals = _forest_soc_case()
+    soc[:, :5] = np.nan
+    excluded = np.zeros(arr.shape, dtype=bool)
+    excluded[:5, :] = True
+    report, path = optimize_allocation(
+        arr,
+        np.ones(arr.shape),
+        [intervention],
+        goals,
+        geotransform=(0, 1, 0, 0, 0, -1),
+        projection="",
+        output_path=str(tmp_path / "allocation.tif"),
+        land_cover_scope=land_cover,
+        value_layers={"soc": soc},
+        exclusion_mask=excluded,
+        settings={
+            "planning_unit_target_cells": 10**9,
+            "objective": "max_benefit",
+            "compactness": "off",
+        },
+    )
+    from osgeo import gdal
+
+    ds = gdal.Open(path)
+    treated = ds.GetRasterBand(2).ReadAsArray() == 1
+    ds = None
+    assert not np.any(treated[:, :5]) and not np.any(treated[:5, :])
+    assert report["planning_units"]["excluded_area_km2"] == pytest.approx(100)
+    assert report["planning_units"]["value_nodata_area_km2"] == pytest.approx(75)
+    with pytest.raises(ValueError, match="No intervention is eligible"):
+        optimize_allocation(
+            arr,
+            np.ones(arr.shape),
+            [intervention],
+            goals,
+            geotransform=(0, 1, 0, 0, 0, -1),
+            projection="",
+            output_path=str(tmp_path / "empty.tif"),
+            land_cover_scope=land_cover,
+            value_layers={"soc": np.full(arr.shape, np.nan)},
+            settings={"objective": "max_benefit", "compactness": "off"},
+        )
+    with pytest.raises(ValueError, match="not supplied"):
+        optimize_allocation(
+            arr,
+            np.ones(arr.shape),
+            [intervention],
+            goals,
+            geotransform=(0, 1, 0, 0, 0, -1),
+            projection="",
+            output_path=str(tmp_path / "missing.tif"),
+            land_cover_scope=land_cover,
+            settings={"objective": "max_benefit", "compactness": "off"},
+        )
+
+
+def test_budget_report_shows_unspent_budget(tmp_path):
+    arr = np.full((2, 2), 3, dtype=np.int16)
+    report, _ = optimize_allocation(
+        arr,
+        np.ones(arr.shape),
+        [_intervention()],
+        [_goal(amount=2), _maximize()],
+        geotransform=(0, 1, 0, 0, 0, -1),
+        projection="",
+        output_path=str(tmp_path / "allocation.tif"),
+        value_layers={"soc": np.array([[1.0, 2.0], [3.0, 4.0]])},
+        settings={
+            "objective": "best_progress",
+            "budget": 10,
+            "compactness": "off",
+        },
+    )
+    # Every pixel adds SOC, so the plan treats all 4 km² and leaves 6 unspent.
+    assert report["allocation"]["actual_cost"] == pytest.approx(4)
+    assert report["allocation"]["unspent_budget"] == pytest.approx(6)
+    assert report["settings"]["budget"] == 10

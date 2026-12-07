@@ -25,43 +25,9 @@ _h_align = Alignment(horizontal="center", wrap_text=True)
 _c_align = Alignment(horizontal="center")
 
 
-def save_priority_reports(path: Path, summary: dict, params: dict) -> dict:
-    """Write a priority summary and its settings to JSON and Excel."""
-    path = Path(path)
-    report = {"summary": summary, "parameters": params}
-    with open(path.with_suffix(".json"), "w", encoding="utf-8") as target:
-        json.dump(report, target, indent=2, allow_nan=False)
-    workbook = Workbook()
-    sheet = workbook.active
-    sheet.title = "Planning priorities"
-    sheet.append(["Metric", "Value"])
-
-    def write_values(sheet, value, prefix=""):
-        if isinstance(value, dict):
-            for key, child in value.items():
-                write_values(sheet, child, f"{prefix}.{key}" if prefix else str(key))
-        elif isinstance(value, list):
-            for index, child in enumerate(value, start=1):
-                write_values(sheet, child, f"{prefix}[{index}]")
-        else:
-            sheet.append([prefix, value])
-            for cell in sheet[sheet.max_row]:
-                if isinstance(cell.value, str):
-                    cell.data_type = "s"
-
-    write_values(sheet, summary)
-    sheet.append(
-        ["Interpretation", "Relative preferences, not measured gains or probabilities."]
-    )
-    settings = workbook.create_sheet("Settings and provenance")
-    settings.append(["Setting", "Value"])
-    write_values(settings, params)
-    for sheet in workbook:
-        sheet.freeze_panes = "A2"
-        sheet.column_dimensions["A"].width = 55
-        sheet.column_dimensions["B"].width = 70
-    workbook.save(path.with_suffix(".xlsx"))
-    return report
+def _measure_label(row: Dict[str, Any]) -> str:
+    layer_id = row.get("value_layer_id")
+    return "Area (km²)" if not layer_id else f"Value: {layer_id}"
 
 
 def load_hotspot_zones(vector_path: str) -> list:
@@ -604,21 +570,73 @@ def save_ldn_planning_excel(
         ws.append(["LP cost", optimization_summary.get("cost_lp")])
         allocation = optimization_summary.get("allocation") or {}
         ws.append(["Actual cost", allocation.get("actual_cost")])
+        budget = (optimization_summary.get("settings") or {}).get("budget")
+        if budget is not None:
+            ws.append(["Budget", budget])
+            ws.append(["Unspent budget", allocation.get("unspent_budget")])
         ws.append(["Whole-pixel feasible", allocation.get("whole_pixel_feasible")])
+        units = optimization_summary.get("planning_units") or {}
+        ws.append(["Excluded area (km²)", units.get("excluded_area_km2")])
+        ws.append(["Area without value data (km²)", units.get("value_nodata_area_km2")])
+        for warning in optimization_summary.get("warnings") or []:
+            ws.append(["Warning", warning])
         ws.append([])
         ws.append(
-            ["Goal", "Target (km²)", "Achieved (km²)", "Shortfall (km²)", "Satisfied"]
+            [
+                "Goal",
+                "Measure",
+                "Direction",
+                "Target",
+                "Achieved",
+                "Shortfall",
+                "Satisfied",
+            ]
         )
         for row in allocation.get("goals", optimization_summary.get("goals_lp", [])):
             ws.append(
                 [
                     row.get("name", row.get("id")),
-                    row.get("target_km2"),
-                    row.get("achieved_km2"),
-                    row.get("shortfall_km2"),
+                    _measure_label(row),
+                    row.get("direction"),
+                    row.get("target"),
+                    row.get("achieved"),
+                    row.get("shortfall"),
                     row.get("satisfied"),
                 ]
             )
+        objectives = allocation.get(
+            "objectives", optimization_summary.get("objectives_lp", [])
+        )
+        if objectives:
+            ws.append([])
+            ws.append(
+                [
+                    "Objective",
+                    "Measure",
+                    "Direction",
+                    "Weight",
+                    "Achieved",
+                    "Best possible",
+                    "Share of best",
+                ]
+            )
+            for row in objectives:
+                ws.append(
+                    [
+                        row.get("name", row.get("id")),
+                        _measure_label(row),
+                        row.get("direction"),
+                        row.get("weight"),
+                        row.get("value"),
+                        row.get("best"),
+                        row.get("share_of_best"),
+                    ]
+                )
+        # Goal and layer names are user text; never let them become formulas.
+        for cells in ws.iter_rows():
+            for cell in cells:
+                if isinstance(cell.value, str):
+                    cell.data_type = "s"
     if land_types_summary is not None:
         _write_land_types_sheet(_next_sheet("Land Types"), land_types_summary)
     if hotspot_zones is not None:

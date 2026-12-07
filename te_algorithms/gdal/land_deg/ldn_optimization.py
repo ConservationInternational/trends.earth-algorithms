@@ -19,29 +19,43 @@ ARR_CLASSES = (1, 2, 3)
 ARR_NAMES = {1: "avoid", 2: "reduce", 3: "reverse"}
 
 
+OBJECTIVES = ("min_cost", "max_benefit", "best_progress")
+OBJECTIVE_DIRECTIONS = ("maximize", "minimize")
+COMBINATIONS = ("weighted", "ordered")
+DEFAULT_VALUE_BINS = 32
+DEFAULT_OBJECTIVE_TOLERANCE = 0.001
+
+
 @dataclasses.dataclass
 class PlanningUnits:
     """Raster-derived unit identifiers and their eligible stratum summaries."""
 
     unit_ids: np.ndarray
     strata: list[dict[str, Any]]
-    priority_bands: np.ndarray
     eligible_mask: np.ndarray
     cell_width_pixels: int
-    priority_available: bool
     # Pixel-level stratum IDs (-1 outside strata), used for adjacency and placement.
     stratum_ids: Optional[np.ndarray] = None
+    excluded_area_km2: float = 0.0
+    value_nodata_area_km2: float = 0.0
+    value_bins: dict[str, int] = dataclasses.field(default_factory=dict)
 
 
 @dataclasses.dataclass
 class OptimizationModel:
-    """Sparse LP and mappings needed to expand its solution to planning units."""
+    """Sparse LP and mappings needed to expand its solution to planning units.
+
+    Goal rows and objective goals store, per LP variable, the coefficient used by
+    the LP and its ``multiplier`` (the counting factor: 1, effectiveness, or
+    effectiveness x risk). For value goals the coefficient is the multiplier times
+    the group's mean value density, so written pixels can be scored with their own
+    values as multiplier x pixel value.
+    """
 
     matrix: Any
     rhs: np.ndarray
     bounds: list[Tuple[float, Optional[float]]]
     cost: np.ndarray
-    preference: np.ndarray
     variable_records: list[dict[str, Any]]
     group_records: list[dict[str, Any]]
     goal_records: list[dict[str, Any]]
@@ -49,23 +63,34 @@ class OptimizationModel:
     shortfall_indices: dict[str, int]
     budget: Optional[float]
     objective: str
-    priority_available: bool
+    objective_goals: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    combination: str = "weighted"
+    tolerance: float = DEFAULT_OBJECTIVE_TOLERANCE
+    warnings: list[str] = dataclasses.field(default_factory=list)
 
 
 @dataclasses.dataclass
 class OptimizationResult:
-    """Solver output and user-facing optimization diagnostics."""
+    """Solver output and user-facing optimization diagnostics.
+
+    ``stages`` lists every lexicographic stage in solve order with its minimized
+    vector; compactness keeps them within tolerance of their solved values.
+    ``objectives`` reports each maximize/minimize goal with its LP value, the
+    best value achievable given earlier stages, and its normalizing scale.
+    """
 
     status: str
     message: str
     objective_cost: Optional[float]
     weighted_shortfall: Optional[float]
-    preference_score: Optional[float]
+    benefit: Optional[float]
     variable_values: np.ndarray
     goals: list[dict[str, Any]]
     capacities: list[dict[str, Any]]
     elapsed_seconds: float
     solver: str = "scipy.optimize.linprog(method='highs')"
+    objectives: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    stages: list[dict[str, Any]] = dataclasses.field(default_factory=list)
 
 
 def _as_mapping(value: Any) -> dict:
@@ -113,9 +138,7 @@ def compile_scope_masks(
             raise ValueError("Scoped rows require an aligned planning raster.")
         unknown = set(region_ids) - set(available_regions)
         if unknown:
-            raise ValueError(
-                f"Unknown scope region IDs: {', '.join(sorted(unknown))}."
-            )
+            raise ValueError(f"Unknown scope region IDs: {', '.join(sorted(unknown))}.")
         key_data = json.dumps(
             {"regions": region_ids, "land_cover_classes": classes},
             separators=(",", ":"),
@@ -148,6 +171,44 @@ def compile_scope_masks(
     return intervention_rows, goal_rows, masks
 
 
+def compile_exclusion_mask(
+    exclusions: Optional[Mapping[str, Any]],
+    shape: Tuple[int, int],
+    region_masks: Optional[Mapping[str, np.ndarray]] = None,
+    land_cover: Optional[np.ndarray] = None,
+) -> Optional[np.ndarray]:
+    """Union of the plan-level excluded regions and land-cover classes.
+
+    Returns None when nothing is excluded. Unlike row scopes, which keep pixels
+    inside both the regions and the classes, exclusions remove pixels inside
+    either.
+    """
+    exclusions = _as_mapping(exclusions) if exclusions else {}
+    region_ids = sorted(set(map(str, exclusions.get("region_ids") or ())))
+    classes = sorted(set(map(int, exclusions.get("land_cover_classes") or ())))
+    if not region_ids and not classes:
+        return None
+    mask = np.zeros(shape, dtype=bool)
+    for region_id in region_ids:
+        region_mask = (region_masks or {}).get(region_id)
+        if region_mask is None:
+            raise ValueError(f"Excluded region {region_id!r} is unavailable.")
+        if region_mask.shape != shape:
+            raise ValueError(
+                f"Excluded region {region_id!r} does not match the planning grid."
+            )
+        mask |= region_mask.astype(bool)
+    if classes:
+        if land_cover is None:
+            raise ValueError(
+                "Land-cover classes are excluded but no land-cover layer is available."
+            )
+        if land_cover.shape != shape:
+            raise ValueError("The land-cover layer does not match the planning grid.")
+        mask |= np.isin(land_cover, classes)
+    return mask
+
+
 def _validate_raster_shapes(*arrays: Optional[np.ndarray]) -> Tuple[int, int]:
     shapes = [array.shape for array in arrays if array is not None]
     if not shapes:
@@ -159,50 +220,48 @@ def _validate_raster_shapes(*arrays: Optional[np.ndarray]) -> Tuple[int, int]:
     return shapes[0]
 
 
-def _priority_bands(
-    arr: np.ndarray,
-    valid: np.ndarray,
-    scores: Optional[np.ndarray],
-    coverage: Optional[np.ndarray],
-    score_nodata: Optional[float],
-) -> Tuple[np.ndarray, np.ndarray, bool]:
-    bands = np.zeros(arr.shape, dtype=np.uint8)
-    eligible = valid.copy()
-    if scores is None:
-        if coverage is not None:
-            raise ValueError("A coverage raster requires priority scores.")
-        return bands, eligible, False
+def quantize(
+    values: np.ndarray, mask: np.ndarray, bins: int
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Bin ``values`` inside ``mask`` into at most ``bins`` area-free quantile bins.
 
-    if scores.shape != (3, *arr.shape):
-        raise ValueError("Priority scores must have shape (3, rows, columns).")
-    if coverage is not None and coverage.shape != scores.shape:
-        raise ValueError("Priority coverage must match the three score bands.")
+    Returns integer codes (-1 outside the mask or for non-finite values) and the
+    representative value of each code. With no more distinct values than bins
+    every distinct value keeps its own code, so categorical and coarse inputs
+    stay exact.
+    """
+    if bins < 1:
+        raise ValueError("bins must be at least one.")
+    codes = np.full(values.shape, -1, dtype=np.int64)
+    inside = mask & np.isfinite(values)
+    selected = values[inside]
+    if selected.size == 0:
+        return codes, np.array([], dtype=np.float64)
+    distinct = np.unique(selected)
+    if distinct.size <= bins:
+        codes[inside] = np.searchsorted(distinct, selected)
+        return codes, distinct.astype(np.float64)
+    edges = np.unique(np.quantile(selected, np.linspace(0, 1, bins + 1)[1:-1]))
+    bin_codes = np.searchsorted(edges, selected, side="right")
+    codes[inside] = bin_codes
+    sums = np.bincount(bin_codes, weights=selected, minlength=edges.size + 1)
+    counts = np.bincount(bin_codes, minlength=edges.size + 1)
+    representatives = np.divide(sums, counts, out=np.zeros_like(sums), where=counts > 0)
+    return codes, representatives
 
-    for arr_class in ARR_CLASSES:
-        class_mask = valid & (arr == arr_class)
-        class_scores = scores[arr_class - 1]
-        class_eligible = class_mask & np.isfinite(class_scores)
-        if score_nodata is not None:
-            class_eligible &= class_scores != score_nodata
-        if coverage is not None:
-            class_eligible &= coverage[arr_class - 1] != 2
-        eligible[class_mask] = class_eligible[class_mask]
-        values = class_scores[class_eligible]
-        if values.size == 0:
-            continue
-        quantiles = np.quantile(values, (1 / 3, 2 / 3))
-        bands[class_eligible] = (
-            np.searchsorted(quantiles, values, side="left") + 1
-        ).astype(np.uint8)
-    return bands, eligible, True
+
+def bins_per_layer(total_bins: int, n_layers: int) -> int:
+    """Quantile bins for each of ``n_layers`` layers so strata stay bounded."""
+    if n_layers <= 0:
+        return int(total_bins)
+    return max(4, int(math.floor(float(total_bins) ** (1.0 / n_layers) + 1e-9)))
 
 
 def build_planning_units(
     arr: np.ndarray,
     pixel_areas_km2: np.ndarray,
     land_types: Optional[np.ndarray] = None,
-    priority_scores: Optional[np.ndarray] = None,
-    priority_coverage: Optional[np.ndarray] = None,
+    value_layers: Optional[Mapping[str, np.ndarray]] = None,
     region_masks: Optional[Mapping[str, np.ndarray]] = None,
     goal_regions: Optional[Sequence[Mapping[str, Any]]] = None,
     risk_values: Optional[np.ndarray] = None,
@@ -211,24 +270,33 @@ def build_planning_units(
     cell_size_km: Optional[float] = None,
     arr_nodata: int = -32768,
     land_type_nodata: Optional[int] = None,
-    score_nodata: Optional[float] = None,
+    exclusion_mask: Optional[np.ndarray] = None,
+    value_bins: int = DEFAULT_VALUE_BINS,
 ) -> PlanningUnits:
-    """Derive aligned grid units and class/land-type/priority strata.
+    """Derive aligned grid units and class/land-type/value strata.
 
     The array API keeps raster I/O and AOI transformation in the calling layer.
     ``region_masks`` maps stable region IDs to ARR-grid boolean masks. A unit is
     split by the complete membership signature, so no unit crosses a goal or
     jurisdiction region boundary. Small goal regions can request finer grid
     cells by supplying ``{"region_id": ..., "target_km2": ...}`` entries.
+
+    ``value_layers`` maps layer IDs to per-hectare densities (NaN for nodata).
+    Pixels lacking any layer's value, or inside ``exclusion_mask``, are not
+    eligible for any intervention. Each layer is split into quantile bins whose
+    codes are part of the stratum key; strata keep the exact value total
+    (density x hectares) of their pixels. Continuous cost and risk rasters are
+    binned the same way, keeping exact area-weighted means per stratum.
     """
+    value_layers = dict(value_layers or {})
     shape = _validate_raster_shapes(
         arr,
         pixel_areas_km2,
         land_types,
         risk_values,
         cost_multipliers,
-        priority_coverage[0] if priority_coverage is not None else None,
-        *(priority_scores if priority_scores is not None else ()),
+        exclusion_mask,
+        *value_layers.values(),
     )
     if arr.shape != shape or pixel_areas_km2.shape != shape:
         raise ValueError("ARR values and pixel areas must be two-dimensional.")
@@ -242,21 +310,26 @@ def build_planning_units(
         raise ValueError("Cost raster values must be non-negative.")
     if target_cells < 1:
         raise ValueError("target_cells must be at least one.")
+    if value_bins < 1:
+        raise ValueError("value_bins must be at least one.")
     if np.any(~np.isfinite(pixel_areas_km2)) or np.any(pixel_areas_km2 < 0):
         raise ValueError("Pixel areas must be finite and non-negative.")
-    rows, cols = shape
     land = np.ones(shape, dtype=np.int32) if land_types is None else land_types
     valid = (arr != arr_nodata) & np.isin(arr, ARR_CLASSES)
     if land_type_nodata is not None:
         valid &= land != land_type_nodata
 
-    bands, eligible, priority_available = _priority_bands(
-        arr,
-        valid,
-        priority_scores,
-        priority_coverage,
-        score_nodata,
-    )
+    eligible = valid & (pixel_areas_km2 > 0)
+    excluded_area = 0.0
+    if exclusion_mask is not None:
+        excluded = eligible & exclusion_mask.astype(bool)
+        excluded_area = float(np.sum(pixel_areas_km2[excluded]))
+        eligible &= ~excluded
+    value_nodata = np.zeros(shape, dtype=bool)
+    for layer in value_layers.values():
+        value_nodata |= eligible & ~np.isfinite(layer)
+    value_nodata_area = float(np.sum(pixel_areas_km2[value_nodata]))
+    eligible &= ~value_nodata
     if region_masks is None:
         region_masks = {}
     if len(region_masks) > 62:
@@ -316,107 +389,113 @@ def build_planning_units(
     unit_ids = np.full(shape, -1, dtype=np.int32)
     unit_ids[valid] = inverse.astype(np.int32)
 
-    eligible &= pixel_areas_km2 > 0
-    strata_pixels = eligible
-    if not np.any(strata_pixels):
-        return PlanningUnits(
-            unit_ids=unit_ids,
-            strata=[],
-            priority_bands=bands,
-            eligible_mask=eligible,
-            cell_width_pixels=cell_width,
-            priority_available=priority_available,
-            stratum_ids=np.full(shape, -1, dtype=np.int32),
-        )
+    layer_bins = bins_per_layer(value_bins, len(value_layers))
+    empty = PlanningUnits(
+        unit_ids=unit_ids,
+        strata=[],
+        eligible_mask=eligible,
+        cell_width_pixels=cell_width,
+        stratum_ids=np.full(shape, -1, dtype=np.int32),
+        excluded_area_km2=excluded_area,
+        value_nodata_area_km2=value_nodata_area,
+        value_bins={layer_id: layer_bins for layer_id in value_layers},
+    )
+    if cost_multipliers is not None:
+        eligible &= np.isfinite(cost_multipliers)
+    if not np.any(eligible):
+        return empty
 
     # Integer region signatures are compact and decoded only for observed
     # strata; region membership itself was rasterized once by the caller.
     if risk_values is None:
         risk_codes = np.zeros(shape, dtype=np.int64)
-        unique_risks = np.array([], dtype=np.float64)
     else:
-        risk_valid = np.isfinite(risk_values)
-        unique_risks, risk_codes = np.unique(
-            risk_values[risk_valid], return_inverse=True
-        )
-        risk_code_raster = np.full(shape, -1, dtype=np.int64)
-        risk_code_raster[risk_valid] = risk_codes
-        risk_codes = risk_code_raster
+        risk_codes, _ = quantize(risk_values, eligible, value_bins)
     if cost_multipliers is None:
         cost_codes = np.zeros(shape, dtype=np.int64)
-        unique_costs = np.array([1.0], dtype=np.float64)
     else:
-        cost_valid = np.isfinite(cost_multipliers)
-        if np.any(eligible & ~cost_valid):
-            eligible &= cost_valid
-            strata_pixels = eligible
-        unique_costs, cost_codes_flat = np.unique(
-            cost_multipliers[cost_valid], return_inverse=True
-        )
-        cost_code_raster = np.full(shape, -1, dtype=np.int64)
-        cost_code_raster[cost_valid] = cost_codes_flat
-        cost_codes = cost_code_raster
+        cost_codes, _ = quantize(cost_multipliers, eligible, value_bins)
+    value_codes = [
+        quantize(layer, eligible, layer_bins)[0] for layer in value_layers.values()
+    ]
     group_keys = np.stack(
         (
-            unit_ids[strata_pixels],
-            arr[strata_pixels].astype(np.int64),
-            land[strata_pixels].astype(np.int64),
-            bands[strata_pixels].astype(np.int64),
-            region_signature[strata_pixels].astype(np.int64),
-            risk_codes[strata_pixels],
-            cost_codes[strata_pixels],
+            unit_ids[eligible],
+            arr[eligible].astype(np.int64),
+            land[eligible].astype(np.int64),
+            region_signature[eligible].astype(np.int64),
+            risk_codes[eligible],
+            cost_codes[eligible],
+            *(codes[eligible] for codes in value_codes),
         ),
         axis=1,
     )
     keys, group_index = np.unique(group_keys, axis=0, return_inverse=True)
-    areas = np.bincount(
-        group_index, weights=pixel_areas_km2[strata_pixels], minlength=len(keys)
-    )
+    group_index = np.asarray(group_index).ravel()
+    pixel_area = pixel_areas_km2[eligible]
+    areas = np.bincount(group_index, weights=pixel_area, minlength=len(keys))
+
+    def area_mean(raster: np.ndarray) -> np.ndarray:
+        finite = np.nan_to_num(raster[eligible], nan=0.0, posinf=0.0, neginf=0.0)
+        totals = np.bincount(
+            group_index, weights=finite * pixel_area, minlength=len(keys)
+        )
+        return np.divide(totals, areas, out=np.zeros_like(totals), where=areas > 0)
+
+    risk_means = area_mean(risk_values) if risk_values is not None else None
+    cost_means = area_mean(cost_multipliers) if cost_multipliers is not None else None
+    # Value totals: density per ha x 100 ha per km2 x km2.
+    value_totals = {
+        layer_id: np.bincount(
+            group_index,
+            weights=layer[eligible] * 100.0 * pixel_area,
+            minlength=len(keys),
+        )
+        for layer_id, layer in value_layers.items()
+    }
     stratum_ids = np.full(shape, -1, dtype=np.int32)
-    stratum_ids[strata_pixels] = np.asarray(group_index).ravel().astype(np.int32)
+    stratum_ids[eligible] = group_index.astype(np.int32)
     signature_to_regions = {
         int(signature): tuple(
             region_id
             for index, region_id in enumerate(region_names)
             if int(signature) & (1 << index)
         )
-        for signature in np.unique(keys[:, 4])
+        for signature in np.unique(keys[:, 3])
     }
     strata = []
     for idx, key in enumerate(keys):
-        (
-            unit_id,
-            arr_class,
-            land_type,
-            band,
-            signature,
-            risk_code,
-            cost_code,
-        ) = map(int, key)
+        unit_id, arr_class, land_type, signature, risk_code, cost_code = map(
+            int, key[:6]
+        )
         strata.append(
             {
                 "stratum_id": idx,
                 "unit_id": unit_id,
                 "arr_class": arr_class,
                 "land_type": land_type,
-                "priority_band": band,
                 "area_km2": float(areas[idx]),
                 "region_ids": signature_to_regions[signature],
                 "risk": (
-                    float(unique_risks[risk_code])
-                    if risk_values is not None and risk_code >= 0
+                    float(risk_means[idx])
+                    if risk_means is not None and risk_code >= 0
                     else None
                 ),
+                "risk_code": risk_code,
                 "cost_multiplier": (
-                    float(unique_costs[cost_code])
-                    if cost_multipliers is not None and cost_code >= 0
-                    else 1.0
+                    float(cost_means[idx]) if cost_means is not None else 1.0
                 ),
+                "cost_code": cost_code,
+                "value_codes": tuple(int(code) for code in key[6:]),
+                "values": {
+                    layer_id: float(totals[idx])
+                    for layer_id, totals in value_totals.items()
+                },
             }
         )
     if not math.isclose(
         sum(stratum["area_km2"] for stratum in strata),
-        float(np.sum(pixel_areas_km2[strata_pixels])),
+        float(np.sum(pixel_area)),
         rel_tol=1e-10,
         abs_tol=1e-10,
     ):
@@ -427,15 +506,7 @@ def build_planning_units(
         len(strata),
         valid_area,
     )
-    return PlanningUnits(
-        unit_ids=unit_ids,
-        strata=strata,
-        priority_bands=bands,
-        eligible_mask=eligible,
-        cell_width_pixels=cell_width,
-        priority_available=priority_available,
-        stratum_ids=stratum_ids,
-    )
+    return dataclasses.replace(empty, strata=strata, stratum_ids=stratum_ids)
 
 
 def _eligible_for_goal(group: Mapping[str, Any], goal: Mapping[str, Any]) -> bool:
@@ -456,11 +527,12 @@ def _eligible_for_intervention_group(
     return not land_types or int(group["land_type"]) in set(map(int, land_types))
 
 
-def _goal_coefficient(
+def _goal_multiplier(
     group: Mapping[str, Any],
     intervention: Mapping[str, Any],
     goal: Mapping[str, Any],
 ) -> float:
+    """Counting factor per treated km² (or per unit of value) for a goal."""
     counting = goal.get("counting", "treated_area")
     if counting == "treated_area":
         return 1.0
@@ -481,6 +553,34 @@ def _goal_coefficient(
     raise ValueError(f"Unsupported goal counting mode: {counting!r}.")
 
 
+def _value_density(group: Mapping[str, Any], layer_id: Optional[str]) -> float:
+    """Value per km² of a group (1 for area goals)."""
+    if layer_id is None:
+        return 1.0
+    values = group.get("values") or {}
+    if layer_id not in values:
+        raise ValueError(f"Value layer {layer_id!r} is not available in the strata.")
+    area = float(group["area_km2"])
+    return float(values[layer_id]) / area if area > 0 else 0.0
+
+
+def _group_key(group: Mapping[str, Any], override_cost: Optional[float]) -> tuple:
+    risk = group.get("risk")
+    cost = (
+        float(override_cost)
+        if override_cost is not None
+        else float(group.get("cost_multiplier", 1.0))
+    )
+    return (
+        tuple(group.get("region_ids", ())),
+        int(group["arr_class"]),
+        int(group["land_type"]),
+        group.get("risk_code", None if risk is None else float(risk)),
+        group.get("cost_code", cost) if override_cost is None else cost,
+        tuple(group.get("value_codes", ())),
+    )
+
+
 def build_model(
     strata: Sequence[Mapping[str, Any]],
     interventions: Sequence[Any],
@@ -489,14 +589,29 @@ def build_model(
     budget: Optional[float] = None,
     region_areas_km2: Optional[Mapping[str, float]] = None,
     cost_multipliers: Optional[Mapping[int, float]] = None,
+    combination: str = "weighted",
+    tolerance: float = DEFAULT_OBJECTIVE_TOLERANCE,
 ) -> OptimizationModel:
-    """Build an exactly aggregated sparse LP from planning-unit strata."""
+    """Build an aggregated sparse LP from planning-unit strata.
+
+    Strata with the same scope membership, class, land type and risk, cost and
+    value bins are merged; risk, cost and value densities become area-weighted
+    means, so totals over whole groups are exact. ``at_least``/``at_most`` goals
+    become constraint rows; ``maximize``/``minimize`` goals become objective
+    vectors used by :func:`solve_model`.
+    """
     from scipy.sparse import coo_matrix
 
-    if objective not in ("min_cost", "best_progress"):
-        raise ValueError("objective must be 'min_cost' or 'best_progress'.")
+    if objective not in OBJECTIVES:
+        raise ValueError(f"objective must be one of {', '.join(OBJECTIVES)}.")
+    if combination not in COMBINATIONS:
+        raise ValueError(f"combination must be one of {', '.join(COMBINATIONS)}.")
+    if not 0 <= tolerance < 1:
+        raise ValueError("The objective tolerance must be in [0, 1).")
     if objective == "best_progress" and (budget is None or budget < 0):
         raise ValueError("best_progress requires a non-negative budget.")
+    if budget is not None and budget < 0:
+        raise ValueError("The budget must be non-negative.")
     intervention_rows = [_as_mapping(row) for row in interventions]
     goal_rows = [_as_mapping(row) for row in goals]
     intervention_by_id = {row["id"]: row for row in intervention_rows}
@@ -506,35 +621,44 @@ def build_model(
     if len(set(goal_ids)) != len(goal_ids):
         raise ValueError("Goal IDs must be unique.")
 
-    # Merge only strata with identical goal membership, class, land type, priority
-    # band, risk, and cost multiplier. This is exact for all constraints below.
     grouped: dict[tuple, dict[str, Any]] = {}
     for source_index, raw in enumerate(strata):
         group = dict(raw)
-        if group.get("area_km2", 0) <= 0:
+        area = float(group.get("area_km2", 0))
+        if area <= 0:
             continue
-        key = (
-            tuple(group.get("region_ids", ())),
-            int(group["arr_class"]),
-            int(group["land_type"]),
-            int(group.get("priority_band", 0)),
-            (None if group.get("risk") is None else float(group["risk"])),
-            float(
-                (cost_multipliers or {}).get(
-                    source_index, group.get("cost_multiplier", 1.0)
-                )
-            ),
+        override = (cost_multipliers or {}).get(source_index)
+        key = _group_key(group, override)
+        cost = float(
+            override if override is not None else group.get("cost_multiplier", 1.0)
         )
         if key not in grouped:
             grouped[key] = {
                 **group,
                 "area_km2": 0.0,
                 "source_stratum_ids": [],
-                "cost_multiplier": key[-1],
+                "_risk_area": 0.0,
+                "_cost_area": 0.0,
+                "values": {},
             }
-        grouped[key]["area_km2"] += float(group["area_km2"])
-        grouped[key]["source_stratum_ids"].append(group.get("stratum_id", source_index))
+        record = grouped[key]
+        record["area_km2"] += area
+        record["source_stratum_ids"].append(group.get("stratum_id", source_index))
+        if group.get("risk") is not None:
+            record["_risk_area"] += float(group["risk"]) * area
+        record["_cost_area"] += cost * area
+        for layer_id, total in (group.get("values") or {}).items():
+            record["values"][layer_id] = record["values"].get(layer_id, 0.0) + float(
+                total
+            )
     group_records = list(grouped.values())
+    for record in group_records:
+        area = record["area_km2"]
+        if record.get("risk") is not None:
+            record["risk"] = record.pop("_risk_area") / area
+        else:
+            record.pop("_risk_area")
+        record["cost_multiplier"] = record.pop("_cost_area") / area
 
     variables: list[dict[str, Any]] = []
     for group_index, group in enumerate(group_records):
@@ -550,42 +674,93 @@ def build_model(
                     "intervention_id": intervention["id"],
                     "cost": float(intervention.get("relative_cost_per_km2", 1.0))
                     * group["cost_multiplier"],
-                    "preference": float(group.get("priority_band", 0)),
                 }
             )
     if not variables:
         raise ValueError("No intervention is eligible for any planning-unit stratum.")
-    intervention_by_id = {row["id"]: row for row in intervention_rows}
+
+    def can_treat(group: Mapping[str, Any], intervention_id: str) -> bool:
+        intervention = intervention_by_id[intervention_id]
+        return int(group["arr_class"]) in set(
+            map(int, intervention.get("arr_classes", ()))
+        ) and _eligible_for_intervention_group(group, intervention)
 
     capacities = []
     goal_definitions = []
+    objective_goals = []
     for goal in goal_rows:
+        if goal.get("note_only"):
+            continue
         ids = set(goal.get("intervention_ids", ()))
         unknown = ids - set(intervention_by_id)
         if unknown:
             raise ValueError(
                 f"Goal {goal['id']!r} references unknown interventions: {unknown}"
             )
-        matched_groups = [
-            group
-            for group in group_records
-            if _eligible_for_goal(group, goal)
-            and any(
-                intervention_id in ids
-                and int(group["arr_class"])
-                in set(
-                    map(int, intervention_by_id[intervention_id].get("arr_classes", ()))
-                )
-                and _eligible_for_intervention_group(
-                    group, intervention_by_id[intervention_id]
-                )
-                for intervention_id in ids
-            )
-        ]
-        reference_area = sum(group["area_km2"] for group in matched_groups)
         direction = goal.get("direction", "at_least")
-        amount = float(goal.get("amount", 0))
+        if direction not in ("at_least", "at_most", *OBJECTIVE_DIRECTIONS):
+            raise ValueError(f"Unsupported goal direction: {direction!r}.")
+        layer_id = goal.get("value_layer_id") or None
         unit = goal.get("unit", "km2")
+        if layer_id is not None and unit not in ("value", "percent_value"):
+            unit = "value"
+        if layer_id is None and unit in ("value", "percent_value"):
+            raise ValueError(f"Goal {goal['id']!r} needs a value layer for {unit!r}.")
+        matched_group_ids = {
+            idx
+            for idx, group in enumerate(group_records)
+            if _eligible_for_goal(group, goal)
+            and any(can_treat(group, intervention_id) for intervention_id in ids)
+        }
+        if not matched_group_ids and (
+            layer_id is not None or direction in OBJECTIVE_DIRECTIONS
+        ):
+            raise ValueError(
+                f"Goal {goal.get('name', goal['id'])!r} has no eligible area left "
+                "after exclusions and value-layer nodata."
+            )
+        coefficients: dict[int, float] = {}
+        multipliers: dict[int, float] = {}
+        for variable_index, variable in enumerate(variables):
+            if variable["intervention_id"] not in ids:
+                continue
+            group_index = variable["group_index"]
+            if group_index not in matched_group_ids:
+                continue
+            group = group_records[group_index]
+            multiplier = _goal_multiplier(
+                group, intervention_by_id[variable["intervention_id"]], goal
+            )
+            multipliers[variable_index] = multiplier
+            coefficients[variable_index] = multiplier * _value_density(group, layer_id)
+        measure = {
+            "_value_layer_id": layer_id,
+            "_matched_group_indices": matched_group_ids,
+            "_coefficients": coefficients,
+            "_multipliers": multipliers,
+        }
+        if direction in OBJECTIVE_DIRECTIONS:
+            sign = 1.0 if direction == "maximize" else -1.0
+            benefit = np.zeros(len(variables), dtype=np.float64)
+            for variable_index, coefficient in coefficients.items():
+                benefit[variable_index] = sign * coefficient
+            objective_goals.append(
+                {
+                    **goal,
+                    **measure,
+                    "_sign": sign,
+                    "_weight": float(goal.get("weight", 1.0) or 1.0),
+                    "_benefit": benefit,
+                }
+            )
+            continue
+
+        reference_area = sum(
+            group_records[idx]["area_km2"] for idx in matched_group_ids
+        )
+        if goal.get("amount") is None:
+            raise ValueError(f"Goal {goal['id']!r} needs an amount.")
+        amount = float(goal["amount"])
         if unit == "ha":
             target = amount / 100.0
         elif unit == "km2":
@@ -605,62 +780,50 @@ def build_model(
             if ha_per_unit is None or ha_per_unit < 0:
                 raise ValueError(f"Custom goal {goal['id']!r} needs hectares_per_unit.")
             target = amount * float(ha_per_unit) / 100.0
+        elif unit == "value":
+            target = amount
+        elif unit == "percent_value":
+            target = (
+                amount
+                / 100.0
+                * sum(
+                    float(group_records[idx]["values"].get(layer_id, 0.0))
+                    for idx in matched_group_ids
+                )
+            )
         else:
             raise ValueError(f"Unsupported goal unit: {unit!r}.")
-        if direction not in ("at_least", "at_most"):
-            raise ValueError(f"Unsupported goal direction: {direction!r}.")
-        if goal.get("note_only"):
-            continue
         capacity = 0.0
-        for group in matched_groups:
+        for idx in matched_group_ids:
+            group = group_records[idx]
             best = 0.0
             for intervention_id in ids:
-                intervention = intervention_by_id[intervention_id]
-                if int(group["arr_class"]) not in set(
-                    map(int, intervention.get("arr_classes", ()))
-                ):
-                    continue
-                if not _eligible_for_intervention_group(group, intervention):
-                    continue
-                best = max(best, _goal_coefficient(group, intervention, goal))
+                if can_treat(group, intervention_id):
+                    best = max(
+                        best,
+                        _goal_multiplier(
+                            group, intervention_by_id[intervention_id], goal
+                        )
+                        * _value_density(group, layer_id),
+                    )
             capacity += group["area_km2"] * best
         capacities.append(
             {
                 "goal_id": goal["id"],
-                "target_km2": target,
-                "capacity_km2": capacity,
-                "gap_km2": max(0.0, target - capacity)
-                if direction == "at_least"
-                else 0.0,
+                "measure": "area" if layer_id is None else "value",
+                "value_layer_id": layer_id,
+                "target": target,
+                "capacity": capacity,
+                "gap": max(0.0, target - capacity) if direction == "at_least" else 0.0,
                 "feasible_by_capacity": direction != "at_least"
                 or target <= capacity + 1e-9,
             }
         )
-        matched_group_ids = {
-            idx
-            for idx, group in enumerate(group_records)
-            if _eligible_for_goal(group, goal)
-            and any(
-                intervention_id in ids
-                and int(group["arr_class"])
-                in set(
-                    map(
-                        int,
-                        intervention_by_id[intervention_id].get("arr_classes", ()),
-                    )
-                )
-                and _eligible_for_intervention_group(
-                    group, intervention_by_id[intervention_id]
-                )
-                for intervention_id in ids
-            )
-        }
-        goal_definitions.append(
-            {
-                **goal,
-                "_target_km2": target,
-                "_matched_group_indices": matched_group_ids,
-            }
+        goal_definitions.append({**goal, **measure, "_target": target})
+
+    if objective == "max_benefit" and not objective_goals:
+        raise ValueError(
+            "Maximize benefit needs at least one goal that maximizes or minimizes."
         )
 
     n_x = len(variables)
@@ -690,50 +853,46 @@ def build_model(
     goal_constraint_rows = {}
     for goal in goal_definitions:
         goal_id = goal["id"]
-        row_start = row
-        ids = set(goal.get("intervention_ids", ()))
-        goal_coefficients = {}
-        for variable_index, variable in enumerate(variables):
-            if variable["intervention_id"] not in ids:
-                continue
-            group_index = variable["group_index"]
-            if group_index not in goal["_matched_group_indices"]:
-                continue
-            group = group_records[group_index]
-            coef = _goal_coefficient(
-                group, intervention_by_id[variable["intervention_id"]], goal
-            )
-            goal_coefficients[variable_index] = coef
-            sign = 1.0 if goal.get("direction", "at_least") == "at_most" else -1.0
-            if coef:
+        at_least = goal.get("direction", "at_least") == "at_least"
+        sign = -1.0 if at_least else 1.0
+        for variable_index, coefficient in goal["_coefficients"].items():
+            if coefficient:
                 row_indices.append(row)
                 col_indices.append(variable_index)
-                values.append(sign * coef)
-        if goal.get("direction", "at_least") == "at_least":
+                values.append(sign * coefficient)
+        if at_least:
             slack_idx = shortfall_indices.get(goal_id)
             if slack_idx is not None:
                 row_indices.append(row)
                 col_indices.append(slack_idx)
                 values.append(-1.0)
-            rhs_values.append(-float(goal["_target_km2"]))
+            rhs_values.append(-float(goal["_target"]))
         else:
-            rhs_values.append(float(goal["_target_km2"]))
+            rhs_values.append(float(goal["_target"]))
         goal_constraint_rows[goal_id] = {
-            "row": row_start,
-            "coefficients": goal_coefficients,
+            "row": row,
+            "coefficients": goal["_coefficients"],
             **goal,
         }
         row += 1
 
-    if objective == "best_progress":
-        row_indices.extend([row] * n_x)
-        col_indices.extend(range(n_x))
-        values.extend(
-            [float(variable["cost"]) for variable in variables]
-            + [0.0] * (n_x - len(variables))
-        )
+    warnings = []
+    if budget is not None and objective in ("best_progress", "max_benefit"):
+        row_indices.extend([row] * len(variables))
+        col_indices.extend(range(len(variables)))
+        values.extend(float(variable["cost"]) for variable in variables)
         rhs_values.append(float(budget))
         row += 1
+    if objective == "max_benefit" and budget is None:
+        capped = any(
+            goal.get("direction") == "at_most" and goal["_value_layer_id"] is None
+            for goal in goal_definitions
+        )
+        if not capped:
+            warnings.append(
+                "Maximize benefit has no budget and no at-most area target, so "
+                "every location that adds benefit is treated."
+            )
 
     matrix = coo_matrix(
         (values, (row_indices, col_indices)), shape=(row, n_x), dtype=np.float64
@@ -742,13 +901,12 @@ def build_model(
     if matrix.shape[0] != len(rhs):
         raise RuntimeError("LP constraint matrix and right-hand side are inconsistent.")
     costs = np.zeros(n_x, dtype=np.float64)
-    preference = np.zeros(n_x, dtype=np.float64)
     for idx, variable in enumerate(variables):
         costs[idx] = variable["cost"]
-        preference[idx] = variable["preference"]
-    for goal_id, idx in shortfall_indices.items():
-        costs[idx] = 0.0
-        preference[idx] = 0.0
+    for goal in objective_goals:
+        goal["_benefit"] = np.concatenate(
+            (goal["_benefit"], np.zeros(n_x - len(variables)))
+        )
     bounds = [(0.0, group_records[v["group_index"]]["area_km2"]) for v in variables]
     bounds.extend((0.0, None) for _ in shortfall_indices)
     goal_constraint_rows["_capacities"] = capacities
@@ -757,7 +915,6 @@ def build_model(
         rhs=rhs,
         bounds=bounds,
         cost=costs,
-        preference=preference,
         variable_records=variables,
         group_records=group_records,
         goal_records=goal_definitions,
@@ -765,21 +922,134 @@ def build_model(
         shortfall_indices=shortfall_indices,
         budget=budget,
         objective=objective,
-        priority_available=any(
-            int(group.get("priority_band", 0)) > 0 for group in group_records
-        ),
+        objective_goals=objective_goals,
+        combination=combination,
+        tolerance=float(tolerance),
+        warnings=warnings,
     )
 
 
 def _shortfall_weights(model: OptimizationModel) -> np.ndarray:
-    """Objective-B stage-1 weights: 1/T_g on each goal's shortfall variable."""
+    """Best-progress stage-1 weights: 1/T_g on each goal's shortfall variable."""
     weights = np.zeros_like(model.cost)
     if model.objective == "best_progress":
         for goal in model.goal_records:
             slack_index = model.shortfall_indices.get(goal["id"])
             if slack_index is not None:
-                weights[slack_index] = 1.0 / max(float(goal["_target_km2"]), 1e-12)
+                weights[slack_index] = 1.0 / max(float(goal["_target"]), 1e-12)
     return weights
+
+
+def _solve_lp(
+    objective: np.ndarray,
+    matrix: Any,
+    rhs: np.ndarray,
+    bounds: Sequence[Tuple[float, Optional[float]]],
+    backend: str,
+    time_limit: Optional[float],
+    threads: int,
+    killed_callback=None,
+) -> Tuple[str, str, Optional[np.ndarray]]:
+    """Minimize ``objective`` subject to ``matrix @ x <= rhs``; (status, message, x)."""
+    if backend == "scipy":
+        from scipy.optimize import linprog
+
+        result = linprog(
+            objective,
+            A_ub=matrix,
+            b_ub=rhs,
+            bounds=bounds,
+            method="highs",
+            options={"time_limit": time_limit} if time_limit is not None else None,
+        )
+        if result.success:
+            return "optimal", str(result.message), np.asarray(result.x, dtype=float)
+        status = {
+            1: "time_limit",
+            2: "infeasible",
+            3: "unbounded",
+            4: "solver_error",
+        }.get(int(result.status), "solver_error")
+        return status, str(result.message), None
+
+    import highspy
+    from scipy.sparse import csr_matrix
+
+    highs = highspy.Highs()
+    highs.setOptionValue("output_flag", False)
+    highs.setOptionValue("parallel", "on")
+    highs.setOptionValue("threads", int(threads))
+    if time_limit is not None:
+        highs.setOptionValue("time_limit", float(time_limit))
+    lp = highspy.HighsLp()
+    lp.num_col_ = len(objective)
+    lp.num_row_ = matrix.shape[0]
+    lp.col_cost_ = np.asarray(objective, dtype=np.float64)
+    lp.col_lower_ = np.asarray([bound[0] for bound in bounds], dtype=np.float64)
+    lp.col_upper_ = np.asarray(
+        [highspy.kHighsInf if bound[1] is None else bound[1] for bound in bounds],
+        dtype=np.float64,
+    )
+    lp.row_lower_ = np.full(matrix.shape[0], -highspy.kHighsInf)
+    lp.row_upper_ = np.asarray(rhs, dtype=np.float64)
+    row_matrix = csr_matrix(matrix, dtype=np.float64)
+    lp.a_matrix_.format_ = highspy.MatrixFormat.kRowwise
+    lp.a_matrix_.start_ = row_matrix.indptr.astype(np.int32)
+    lp.a_matrix_.index_ = row_matrix.indices.astype(np.int32)
+    lp.a_matrix_.value_ = row_matrix.data.astype(np.float64)
+    pass_status = highs.passModel(lp)
+    if pass_status != highspy.HighsStatus.kOk:
+        raise RuntimeError(f"HiGHS could not load the LP: {pass_status}.")
+
+    def interrupt_on_cancel(event, callback_message, output, input_data, user_data):
+        if killed_callback and killed_callback():
+            user_data.cancelSolve()
+
+    if killed_callback:
+        highs.setCallback(interrupt_on_cancel, highs)
+        highs.enableCallbacks()
+    highs.run()
+    model_status = highs.getModelStatus()
+    solution_data = highs.getSolution()
+    message = highs.modelStatusToString(model_status)
+    if model_status == highspy.HighsModelStatus.kOptimal:
+        if not solution_data.value_valid:
+            raise RuntimeError("The solver reported success without a solution.")
+        return "optimal", message, np.asarray(solution_data.col_value, dtype=float)
+    if model_status == highspy.HighsModelStatus.kInfeasible:
+        return "infeasible", message, None
+    if model_status == highspy.HighsModelStatus.kUnbounded:
+        return "unbounded", message, None
+    if model_status in (
+        highspy.HighsModelStatus.kTimeLimit,
+        highspy.HighsModelStatus.kIterationLimit,
+    ):
+        return (
+            "feasible_limit" if solution_data.value_valid else "time_limit",
+            message,
+            None,
+        )
+    if model_status in (
+        highspy.HighsModelStatus.kInterrupt,
+        highspy.HighsModelStatus.kHighsInterrupt,
+    ):
+        return "cancelled", message, None
+    return "solver_error", message, None
+
+
+STAGE_ORDER = {
+    "min_cost": ("cost", "benefit"),
+    "max_benefit": ("benefit", "cost"),
+    "best_progress": ("shortfall", "benefit", "cost"),
+}
+
+
+def _potential(model: OptimizationModel, vector: np.ndarray) -> float:
+    """Largest absolute value a vector could reach if every variable were full."""
+    upper = np.asarray(
+        [0.0 if bound[1] is None else bound[1] for bound in model.bounds]
+    )
+    return float(np.sum(np.abs(vector) * upper))
 
 
 def solve_model(
@@ -790,8 +1060,20 @@ def solve_model(
     killed_callback=None,
     progress_callback=None,
 ) -> OptimizationResult:
-    """Solve the LP lexicographically: goals/cost first, priority only at equal cost."""
-    from scipy.sparse import vstack
+    """Solve the LP lexicographically, holding each stage near its optimum.
+
+    Stage order depends on the plan objective: ``min_cost`` minimizes cost and
+    then maximizes benefit; ``max_benefit`` maximizes benefit and then minimizes
+    cost; ``best_progress`` minimizes the weighted target shortfall within the
+    budget, then maximizes benefit, then minimizes cost. Benefit comes from
+    maximize/minimize goals. With ``weighted`` combination it is the sum of each
+    goal's weight times its value divided by its best achievable value (solved
+    separately on the same constraints); with ``ordered`` combination each goal
+    is its own stage in goal order. Each stage is held to within 1e-9 (relative)
+    of its optimum, except that earlier goals of an ordered plan may slip by the
+    model tolerance so that later goals can improve.
+    """
+    from scipy.sparse import csr_matrix, vstack
 
     if backend not in ("scipy", "highspy"):
         raise ValueError(f"Unknown optimization backend: {backend!r}.")
@@ -799,241 +1081,213 @@ def solve_model(
         raise ValueError("threads must be zero (automatic) or a positive integer.")
     start = time.monotonic()
     deadline = start + time_limit if time_limit is not None else None
-    if not model.priority_available:
-        # The final preference stage would be constant without priority data.
-        do_priority = False
-    else:
-        do_priority = True
-
-    slack_objective = _shortfall_weights(model)
-    objectives = []
-    if model.objective == "best_progress":
-        objectives.append(slack_objective)
-    objectives.append(model.cost)
-    if do_priority:
-        objectives.append(-model.preference)
-
+    x_count = len(model.variable_records)
+    objective_goals = model.objective_goals
+    kinds = [
+        kind
+        for kind in STAGE_ORDER[model.objective]
+        if kind != "benefit" or objective_goals
+    ]
+    weighted = model.combination == "weighted"
+    benefit_solves = (
+        (len(objective_goals) + (1 if len(objective_goals) > 1 else 0))
+        if weighted
+        else len(objective_goals)
+    )
+    total_solves = len(kinds) - ("benefit" in kinds) + benefit_solves
+    solves_done = [0]
     matrix = model.matrix
     rhs = model.rhs
-    solution = None
-    status = "optimal"
-    message = "Optimal solution found."
-    for stage_index, objective in enumerate(objectives):
+    solution: Optional[np.ndarray] = None
+    stages: list[dict[str, Any]] = []
+    info = [
+        {
+            "id": goal["id"],
+            "name": goal.get("name", goal["id"]),
+            "direction": goal.get("direction"),
+            "value_layer_id": goal["_value_layer_id"],
+            "weight": goal["_weight"],
+            "best": None,
+            "scale": None,
+        }
+        for goal in objective_goals
+    ]
+
+    def failure(status: str, message: str) -> OptimizationResult:
+        return OptimizationResult(
+            status,
+            message,
+            None,
+            None,
+            None,
+            np.zeros_like(model.cost),
+            [],
+            [],
+            time.monotonic() - start,
+            solver=backend,
+        )
+
+    def run(vector: np.ndarray) -> Tuple[str, str, Optional[np.ndarray]]:
         if killed_callback and killed_callback():
-            return OptimizationResult(
-                "cancelled",
-                "Optimization cancelled between solver stages.",
-                None,
-                None,
-                None,
-                np.zeros_like(model.cost),
-                [],
-                [],
-                time.monotonic() - start,
-            )
+            return "cancelled", "Optimization cancelled between solver stages.", None
         remaining = None if deadline is None else deadline - time.monotonic()
         if remaining is not None and remaining <= 0:
-            return OptimizationResult(
-                "time_limit",
-                "The shared optimization deadline expired.",
-                None,
-                None,
-                None,
-                np.zeros_like(model.cost),
-                [],
-                [],
-                time.monotonic() - start,
-            )
-        if backend == "scipy":
-            from scipy.optimize import linprog
-
-            result = linprog(
-                objective,
-                A_ub=matrix,
-                b_ub=rhs,
-                bounds=model.bounds,
-                method="highs",
-                options={"time_limit": remaining} if remaining is not None else None,
-            )
-            stage_success = bool(result.success)
-            stage_message = str(result.message)
-            stage_status = {
-                1: "time_limit",
-                2: "infeasible",
-                3: "unbounded",
-                4: "solver_error",
-            }.get(int(result.status), "solver_error")
-            stage_solution = (
-                np.asarray(result.x, dtype=np.float64) if result.x is not None else None
-            )
-        else:
-            import highspy
-            from scipy.sparse import csr_matrix
-
-            highs = highspy.Highs()
-            highs.setOptionValue("output_flag", False)
-            highs.setOptionValue("parallel", "on")
-            highs.setOptionValue("threads", int(threads))
-            if remaining is not None:
-                highs.setOptionValue("time_limit", float(remaining))
-            lp = highspy.HighsLp()
-            lp.num_col_ = len(objective)
-            lp.num_row_ = matrix.shape[0]
-            lp.col_cost_ = np.asarray(objective, dtype=np.float64)
-            lp.col_lower_ = np.asarray(
-                [bound[0] for bound in model.bounds], dtype=np.float64
-            )
-            lp.col_upper_ = np.asarray(
-                [
-                    highspy.kHighsInf if bound[1] is None else bound[1]
-                    for bound in model.bounds
-                ],
-                dtype=np.float64,
-            )
-            lp.row_lower_ = np.full(matrix.shape[0], -highspy.kHighsInf)
-            lp.row_upper_ = np.asarray(rhs, dtype=np.float64)
-            row_matrix = csr_matrix(matrix, dtype=np.float64)
-            lp.a_matrix_.format_ = highspy.MatrixFormat.kRowwise
-            lp.a_matrix_.start_ = row_matrix.indptr.astype(np.int32)
-            lp.a_matrix_.index_ = row_matrix.indices.astype(np.int32)
-            lp.a_matrix_.value_ = row_matrix.data.astype(np.float64)
-            pass_status = highs.passModel(lp)
-            if pass_status != highspy.HighsStatus.kOk:
-                raise RuntimeError(f"HiGHS could not load the LP: {pass_status}.")
-
-            def interrupt_on_cancel(
-                event, callback_message, output, input_data, user_data
-            ):
-                if killed_callback and killed_callback():
-                    user_data.cancelSolve()
-
-            if killed_callback:
-                highs.setCallback(interrupt_on_cancel, highs)
-                highs.enableCallbacks()
-            highs.run()
-            model_status = highs.getModelStatus()
-            solution_data = highs.getSolution()
-            stage_solution = (
-                np.asarray(solution_data.col_value, dtype=np.float64)
-                if solution_data.value_valid
-                else None
-            )
-            stage_success = model_status == highspy.HighsModelStatus.kOptimal
-            stage_message = highs.modelStatusToString(model_status)
-            if model_status == highspy.HighsModelStatus.kInfeasible:
-                stage_status = "infeasible"
-            elif model_status == highspy.HighsModelStatus.kUnbounded:
-                stage_status = "unbounded"
-            elif model_status in (
-                highspy.HighsModelStatus.kTimeLimit,
-                highspy.HighsModelStatus.kIterationLimit,
-            ):
-                stage_status = (
-                    "feasible_limit" if stage_solution is not None else "time_limit"
-                )
-            elif model_status in (
-                highspy.HighsModelStatus.kInterrupt,
-                highspy.HighsModelStatus.kHighsInterrupt,
-            ):
-                stage_status = "cancelled"
-            else:
-                stage_status = "solver_error"
-
-        if not stage_success:
-            status = stage_status
-            message = stage_message
-            return OptimizationResult(
-                status,
-                message,
-                None,
-                None,
-                None,
-                np.zeros_like(model.cost),
-                [],
-                [],
-                time.monotonic() - start,
-                solver=backend,
-            )
-        if stage_solution is None:
-            raise RuntimeError("The solver reported success without a solution.")
-        solution = stage_solution
-        optimum = float(np.dot(objective, solution))
-        if stage_index == 0 and model.objective == "best_progress":
-            # Preserve the best aggregate weighted shortfall while optimizing cost.
-            row = np.zeros((1, len(model.cost)), dtype=np.float64)
-            for idx, coefficient in enumerate(slack_objective):
-                row[0, idx] = coefficient
-            matrix = vstack((matrix, row), format="csr")
-            rhs = np.append(rhs, optimum + 1e-9)
-        elif (
-            model.objective == "best_progress"
-            and stage_index == 1
-            or model.objective == "min_cost"
-            and stage_index == 0
-        ):
-            # Fix the least-cost solution before priority is considered.
-            row = np.zeros((1, len(model.cost)), dtype=np.float64)
-            row[0, : len(model.variable_records)] = model.cost[
-                : len(model.variable_records)
-            ]
-            matrix = vstack((matrix, row), format="csr")
-            rhs = np.append(rhs, optimum + max(1e-9, abs(optimum) * 1e-9))
+            return "time_limit", "The shared optimization deadline expired.", None
+        outcome = _solve_lp(
+            vector,
+            matrix,
+            rhs,
+            model.bounds,
+            backend,
+            remaining,
+            threads,
+            killed_callback,
+        )
+        solves_done[0] += 1
         if progress_callback:
-            progress_callback(100.0 * (stage_index + 1) / len(objectives))
+            progress_callback(100.0 * solves_done[0] / max(total_solves, 1))
+        return outcome
+
+    def lock(vector: np.ndarray, optimum: float, relative: float) -> None:
+        nonlocal matrix, rhs
+        matrix = vstack((matrix, csr_matrix(vector.reshape(1, -1))), format="csr")
+        rhs = np.append(rhs, optimum + max(1e-9, abs(optimum) * relative))
+
+    for kind in kinds:
+        if kind in ("shortfall", "cost"):
+            vector = _shortfall_weights(model) if kind == "shortfall" else model.cost
+            status, message, stage_solution = run(vector)
+            if stage_solution is None:
+                return failure(status, message)
+            solution = stage_solution
+            optimum = float(vector @ solution)
+            lock(vector, optimum, 1e-9)
+            stages.append({"kind": kind, "name": kind, "vector": vector})
+            continue
+        if not weighted:
+            for index, goal in enumerate(objective_goals):
+                vector = -goal["_benefit"]
+                status, message, stage_solution = run(vector)
+                if stage_solution is None:
+                    return failure(status, message)
+                solution = stage_solution
+                optimum = float(vector @ solution)
+                info[index]["best"] = -optimum
+                info[index]["scale"] = (
+                    abs(optimum) or _potential(model, goal["_benefit"]) or 1.0
+                )
+                # Only earlier goals may slip, so that later goals can improve.
+                last = index == len(objective_goals) - 1
+                lock(vector, optimum, 1e-9 if last else model.tolerance)
+                stages.append(
+                    {
+                        "kind": "benefit",
+                        "name": goal["id"],
+                        "vector": vector,
+                        "tradeable": index == len(objective_goals) - 1,
+                    }
+                )
+            continue
+        # Each goal's best value on the same constraints normalizes its weight.
+        # A single goal needs no separate solve: its stage optimum is its best.
+        if len(objective_goals) > 1:
+            for index, goal in enumerate(objective_goals):
+                status, message, stage_solution = run(-goal["_benefit"])
+                if stage_solution is None:
+                    return failure(status, message)
+                info[index]["best"] = float(goal["_benefit"] @ stage_solution)
+        combined = np.zeros_like(model.cost)
+        for index, goal in enumerate(objective_goals):
+            best = info[index]["best"]
+            scale = abs(best) if best is not None and abs(best) > 1e-12 else 0.0
+            scale = scale or _potential(model, goal["_benefit"]) or 1.0
+            info[index]["scale"] = scale
+            combined += goal["_weight"] / scale * goal["_benefit"]
+        vector = -combined
+        status, message, stage_solution = run(vector)
+        if stage_solution is None:
+            return failure(status, message)
+        solution = stage_solution
+        optimum = float(vector @ solution)
+        if len(objective_goals) == 1:
+            goal = objective_goals[0]
+            info[0]["best"] = float(goal["_benefit"] @ solution)
+            scale = abs(info[0]["best"]) or _potential(model, goal["_benefit"]) or 1.0
+            # Rescale the single objective so the benefit reads as a share of best.
+            vector = vector * info[0]["scale"] / scale
+            optimum = optimum * info[0]["scale"] / scale
+            info[0]["scale"] = scale
+        lock(vector, optimum, 1e-9)
+        stages.append(
+            {"kind": "benefit", "name": "weighted", "vector": vector, "tradeable": True}
+        )
 
     if solution is None:
         raise RuntimeError("The optimizer did not execute a solver stage.")
-    x_count = len(model.variable_records)
+    for stage in stages:
+        stage["value"] = float(stage["vector"] @ solution)
     cost = float(np.dot(model.cost[:x_count], solution[:x_count]))
     weighted_shortfall = (
-        float(np.dot(slack_objective, solution))
+        float(np.dot(_shortfall_weights(model), solution))
         if model.objective == "best_progress"
         else 0.0
     )
-    preference = float(np.dot(model.preference[:x_count], solution[:x_count]))
+    objectives = []
+    benefit = 0.0 if objective_goals and weighted else None
+    for index, goal in enumerate(objective_goals):
+        signed = float(goal["_benefit"] @ solution)
+        best = info[index]["best"]
+        if benefit is not None:
+            benefit += goal["_weight"] * signed / info[index]["scale"]
+        objectives.append(
+            {
+                **info[index],
+                "value": goal["_sign"] * signed,
+                "best": None if best is None else goal["_sign"] * best,
+                "share_of_best": (signed / best)
+                if best and abs(best) > 1e-12
+                else None,
+            }
+        )
     goal_results = []
     for goal in model.goal_records:
-        amount = 0.0
-        for idx, variable in enumerate(model.variable_records):
-            if (
-                variable["intervention_id"] not in set(goal.get("intervention_ids", ()))
-                or variable["group_index"] not in goal["_matched_group_indices"]
-            ):
-                continue
-            amount += solution[idx] * model.goal_rows[goal["id"]]["coefficients"].get(
-                idx, 0.0
-            )
-        target = float(goal["_target_km2"])
+        achieved = sum(
+            solution[idx] * coefficient
+            for idx, coefficient in goal["_coefficients"].items()
+        )
+        target = float(goal["_target"])
         slack = (
             float(solution[model.shortfall_indices[goal["id"]]])
             if goal["id"] in model.shortfall_indices
             else 0.0
         )
-        achieved = amount
         goal_results.append(
             {
                 "id": goal["id"],
                 "name": goal.get("name", goal["id"]),
-                "target_km2": target,
-                "achieved_km2": achieved,
-                "shortfall_km2": max(slack, max(0.0, target - achieved))
+                "measure": "area" if goal["_value_layer_id"] is None else "value",
+                "value_layer_id": goal["_value_layer_id"],
+                "target": target,
+                "achieved": float(achieved),
+                "shortfall": max(slack, max(0.0, target - achieved))
                 if goal.get("direction", "at_least") == "at_least"
                 else 0.0,
                 "direction": goal.get("direction", "at_least"),
             }
         )
-    capacities = model.goal_rows.get("_capacities", [])
     return OptimizationResult(
         status="optimal",
         message="Optimal solution found.",
         objective_cost=cost,
         weighted_shortfall=weighted_shortfall,
-        preference_score=preference,
+        benefit=benefit,
         variable_values=solution,
         goals=goal_results,
-        capacities=capacities,
+        capacities=model.goal_rows.get("_capacities", []),
         elapsed_seconds=time.monotonic() - start,
         solver=backend,
+        objectives=objectives,
+        stages=stages,
     )
 
 
@@ -1226,20 +1480,87 @@ def _model_boundary(
     return total
 
 
+RankingKey = list[Tuple[Optional[str], float, dict[tuple[int, str], float]]]
+
+
+def _ranking_keys(
+    model: OptimizationModel, result: Optional[OptimizationResult]
+) -> list[RankingKey]:
+    """Keys that rank strata and pixels by benefit, most important first.
+
+    Each key is a list of ``(value_layer_id, factor, multiplier by (group,
+    intervention))`` terms; a location's key value is the sum over terms of
+    factor x multiplier x value density (1 for area goals). Weighted plans
+    have one key combining every objective goal with its normalized weight;
+    ordered plans have one key per objective goal in goal order.
+    """
+    if not model.objective_goals:
+        return []
+    scales = {
+        row["id"]: float(row.get("scale") or 1.0)
+        for row in (result.objectives if result is not None else [])
+    }
+    terms = []
+    for goal in model.objective_goals:
+        by_pair = {
+            (
+                int(model.variable_records[v]["group_index"]),
+                model.variable_records[v]["intervention_id"],
+            ): float(multiplier)
+            for v, multiplier in goal["_multipliers"].items()
+        }
+        if model.combination == "weighted":
+            factor = goal["_sign"] * goal["_weight"] / scales.get(goal["id"], 1.0)
+        else:
+            factor = goal["_sign"]
+        terms.append((goal["_value_layer_id"], factor, by_pair))
+    if model.combination == "weighted":
+        return [terms]
+    return [[term] for term in terms]
+
+
+def _stratum_rank(
+    ranking: Sequence[RankingKey],
+    stratum: Mapping[str, Any],
+    pair: tuple[int, str],
+) -> tuple[float, ...]:
+    area = float(stratum["area_km2"])
+    keys = []
+    for key in ranking:
+        total = 0.0
+        for layer_id, factor, by_pair in key:
+            multiplier = by_pair.get(pair)
+            if not multiplier:
+                continue
+            density = (
+                1.0
+                if layer_id is None
+                else float((stratum.get("values") or {}).get(layer_id, 0.0)) / area
+                if area > 0
+                else 0.0
+            )
+            total += factor * multiplier * density
+        keys.append(total)
+    return tuple(keys)
+
+
 def _disaggregate_by_tie_rule(
     model: OptimizationModel,
     variable_values: np.ndarray,
     strata: Sequence[Mapping[str, Any]],
+    ranking: Optional[Sequence[RankingKey]] = None,
 ) -> dict[tuple[int, str], float]:
-    """Split group totals to strata by priority band, then unit ID (no compactness)."""
+    """Split group totals to strata by benefit density, then unit ID."""
     stratum_by_id = {int(row["stratum_id"]): row for row in strata}
     used: dict[int, float] = defaultdict(float)
     demands: dict[tuple[int, str], float] = defaultdict(float)
+    ranking = list(ranking or ())
     for variable_index, variable in enumerate(model.variable_records):
         area = max(0.0, float(variable_values[variable_index]))
         if area <= 0:
             continue
         group = model.group_records[variable["group_index"]]
+        pair = (int(variable["group_index"]), variable["intervention_id"])
         source_strata = sorted(
             (
                 stratum_by_id[int(stratum_id)]
@@ -1247,7 +1568,7 @@ def _disaggregate_by_tie_rule(
                 if int(stratum_id) in stratum_by_id
             ),
             key=lambda row: (
-                -int(row.get("priority_band", 0)),
+                *(-value for value in _stratum_rank(ranking, row, pair)),
                 int(row.get("unit_id", 0)),
                 int(row["stratum_id"]),
             ),
@@ -1509,15 +1830,17 @@ def improve_compactness(
 ) -> CompactnessResult:
     """Choose which strata receive the LP's treated area so patches are compact.
 
-    ``standard`` holds weighted shortfall and cost at their optimum, keeps the
-    priority score, and minimizes boundary length. ``strong`` holds shortfall and
-    cost, and minimizes ``weight * B/B_ref - P/P_ref`` (boundary B, priority P,
-    references from the greedy allocation and the LP). Candidates are the LP's
+    ``standard`` holds every solver stage (shortfall, cost and benefit) at its
+    solved value and minimizes boundary length. ``strong`` releases the tradeable
+    benefit stage (the weighted benefit, or the last goal of an ordered plan),
+    never cost or shortfall, and minimizes ``weight * B/B_ref - V/V_ref``
+    (boundary B and that benefit V, references from the greedy allocation and
+    the LP). Candidates are the LP's
     variables in use plus any variable no dearer per km² than the dearest one in
     use, or only those in use when that exceeds ``max_candidates``. A greedy
-    region-growing allocation is always computed; it
-    warm-starts highspy and is returned when the MILP is skipped, fails, or is not
-    better. The MILP stops at ``time_limit`` or once its relative gap is within
+    region-growing allocation and the tie-rule allocation are always computed;
+    the more compact of the two warm-starts highspy and is returned when the
+    MILP is skipped, fails, or is not better. The MILP stops at ``time_limit`` or once its relative gap is within
     ``mip_rel_gap``.
     """
     from scipy.sparse import coo_matrix, csr_matrix, hstack, vstack
@@ -1580,7 +1903,9 @@ def improve_compactness(
         "mip_rel_gap_target": float(mip_rel_gap),
     }
 
-    tie_rule = _disaggregate_by_tie_rule(model, values, planning_units.strata)
+    tie_rule = _disaggregate_by_tie_rule(
+        model, values, planning_units.strata, _ranking_keys(model, result)
+    )
     variable_of = {
         (int(records[v]["group_index"]), records[v]["intervention_id"]): v
         for v in range(x_count)
@@ -1605,14 +1930,19 @@ def improve_compactness(
     greedy_boundary = _model_boundary(
         greedy, records, adjacency, perimeter, adjacency_mode
     )
+    tie_boundary = _model_boundary(
+        tie_allocation, records, adjacency, perimeter, adjacency_mode
+    )
     report["model_boundary_km"] = {
-        "tie_rule": _model_boundary(
-            tie_allocation, records, adjacency, perimeter, adjacency_mode
-        ),
+        "tie_rule": tie_boundary,
         "greedy": greedy_boundary,
     }
-    chosen = greedy
     report["method"] = "greedy"
+    # Both placements meet every stage lock; the fallback is the more compact one.
+    if tie_boundary < greedy_boundary:
+        greedy, greedy_boundary = tie_allocation, tie_boundary
+        report["method"] = "tie_rule"
+    chosen = greedy
 
     def candidate_pairs(variables):
         return [
@@ -1774,23 +2104,14 @@ def improve_compactness(
         def tolerance(value):
             return max(1e-7, 1e-6 * abs(value))
 
-        lock_rows = [
-            (
-                model.cost,
-                -np.inf,
-                result.objective_cost + tolerance(result.objective_cost),
-            )
-        ]
-        if model.objective == "best_progress":
-            shortfall = float(result.weighted_shortfall or 0.0)
-            lock_rows.append(
-                (_shortfall_weights(model), -np.inf, shortfall + tolerance(shortfall))
-            )
-        preference_ref = float(result.preference_score or 0.0)
-        if mode == "standard" and model.priority_available:
-            lock_rows.append(
-                (model.preference, preference_ref - tolerance(preference_ref), np.inf)
-            )
+        lock_rows = []
+        traded = None
+        for stage in result.stages:
+            if mode == "strong" and stage.get("tradeable"):
+                traded = stage
+                continue
+            value = float(stage["value"])
+            lock_rows.append((stage["vector"], -np.inf, value + tolerance(value)))
         for vector, lower, upper in lock_rows:
             add_row(
                 [(col, float(vector[col])) for col in np.flatnonzero(vector)],
@@ -1841,8 +2162,8 @@ def improve_compactness(
         if mode == "strong":
             boundary_ref = max(greedy_boundary, 1e-12)
             objective *= weight / boundary_ref
-            if model.priority_available and preference_ref > 0:
-                objective[:n_lp] -= model.preference / preference_ref
+            if traded is not None and abs(float(traded["value"])) > 1e-12:
+                objective[:n_lp] += traded["vector"] / abs(float(traded["value"]))
 
         # The greedy allocation mapped onto MILP columns: a feasible warm start in
         # normal cases and the benchmark the MILP must beat.
@@ -1893,11 +2214,17 @@ def improve_compactness(
             milp_value = float(objective @ solution)
             greedy_value = float(objective @ warm)
             if milp_value < greedy_value - max(1e-9, 1e-9 * abs(greedy_value)):
-                chosen = {
-                    (s, v): float(solution[x_base + k])
-                    for k, (s, v) in enumerate(pairs)
-                    if solution[x_base + k] > _AREA_TOL
-                }
+                chosen = _fold_slivers(
+                    {
+                        (s, v): float(solution[x_base + k])
+                        for k, (s, v) in enumerate(pairs)
+                        if solution[x_base + k] > _AREA_TOL
+                    },
+                    stratum_areas,
+                    a_min,
+                    records,
+                    model.cost,
+                )
                 report["method"] = "milp"
                 report["reason"] = (
                     "Compactness MILP solved within the gap tolerance."
@@ -1916,7 +2243,18 @@ def improve_compactness(
     for (_, v), area in chosen.items():
         group_totals[v] += area
     report["cost"] = float(model.cost[:x_count] @ group_totals)
-    report["preference_score"] = float(model.preference[:x_count] @ group_totals)
+    report["stage_values"] = {
+        stage["name"]: float(stage["vector"][:x_count] @ group_totals)
+        for stage in result.stages
+    }
+    report["traded_stage"] = (
+        next(
+            (stage["name"] for stage in result.stages if stage.get("tradeable")),
+            None,
+        )
+        if mode == "strong"
+        else None
+    )
     report["elapsed_seconds"] = time.monotonic() - started
     demands: dict[tuple[int, str], float] = defaultdict(float)
     for (s, v), area in chosen.items():
@@ -1924,13 +2262,56 @@ def improve_compactness(
     return CompactnessResult(dict(demands), report)
 
 
+def _fold_slivers(
+    chosen: dict[tuple[int, int], float],
+    stratum_areas: np.ndarray,
+    a_min: np.ndarray,
+    records: Sequence[Mapping[str, Any]],
+    cost: np.ndarray,
+    share: float = 1e-3,
+) -> dict[tuple[int, int], float]:
+    """Move solver-noise slivers into a used unit of the same intervention.
+
+    Lock tolerances let the MILP place a negligible area (below ``share`` of a
+    pixel) in an otherwise unused unit, which would write an extra pixel there.
+    The sliver moves to the same variable if possible, else to the largest used
+    unit of the same intervention at no higher cost per km².
+    """
+    chosen = dict(chosen)
+    used: dict[int, float] = defaultdict(float)
+    for (s, _), area in chosen.items():
+        used[s] += area
+    for key, _ in sorted(chosen.items(), key=lambda item: item[1]):
+        s, v = key
+        area = chosen.get(key, 0.0)
+        if area <= 0 or area >= share * max(float(a_min[s]), _AREA_TOL):
+            continue
+        targets = [
+            other
+            for other, other_area in chosen.items()
+            if other[0] != s
+            and other_area > area
+            and records[other[1]]["intervention_id"] == records[v]["intervention_id"]
+            and float(cost[other[1]]) <= float(cost[v]) + 1e-12
+            and stratum_areas[other[0]] - used[other[0]] >= area - 1e-9
+        ]
+        if not targets:
+            continue
+        target = min(targets, key=lambda other: (other[1] != v, -chosen[other]))
+        del chosen[key]
+        chosen[target] += area
+        used[s] -= area
+        used[target[0]] += area
+    return chosen
+
+
 def _compact_order(
     positions: np.ndarray,
     shape: Tuple[int, int],
     treated: np.ndarray,
-    scores: np.ndarray,
+    keys: Sequence[np.ndarray] = (),
 ) -> np.ndarray:
-    """Order pixels by distance to treated pixels (or a seed), then score."""
+    """Order pixels by distance to treated pixels (or a seed), then benefit keys."""
     from scipy.ndimage import distance_transform_edt
 
     rows_idx, cols_idx = np.divmod(positions, shape[1])
@@ -1939,12 +2320,13 @@ def _compact_order(
     c0 = max(int(cols_idx.min()) - 1, 0)
     c1 = min(int(cols_idx.max()) + 2, shape[1])
     window = treated[r0:r1, c0:c1]
+    ranked = [-key for key in reversed(list(keys))]
     if np.any(window):
         distance = distance_transform_edt(~window)[rows_idx - r0, cols_idx - c0]
     else:
-        seed = int(np.lexsort((positions, -scores))[0])
+        seed = int(np.lexsort((positions, *ranked))[0])
         distance = np.hypot(rows_idx - rows_idx[seed], cols_idx - cols_idx[seed])
-    return positions[np.lexsort((positions, -scores, distance))]
+    return positions[np.lexsort((positions, *ranked, distance))]
 
 
 def allocation_patch_metrics(
@@ -2018,7 +2400,7 @@ def build_allocation_arrays(
     model: OptimizationModel,
     result: OptimizationResult,
     interventions: Sequence[Any],
-    priority_scores: Optional[np.ndarray] = None,
+    value_layers: Optional[Mapping[str, np.ndarray]] = None,
     arr_nodata: int = -32768,
     stratum_demands: Optional[Mapping[tuple[int, str], float]] = None,
     compact_fill: Optional[str] = None,
@@ -2027,18 +2409,44 @@ def build_allocation_arrays(
     """Disaggregate an LP solution to whole pixels without exceeding LP quotas.
 
     ``stratum_demands`` (from :func:`improve_compactness`) fixes the km² per
-    (stratum, intervention); otherwise group totals are split by priority band and
-    unit ID. With ``compact_fill`` ("same_intervention" or "any_intervention"),
-    whole strata are written first and partly filled strata grow outward from
-    already treated pixels instead of following score and row-major order.
+    (stratum, intervention); otherwise group totals are split by benefit density
+    and unit ID. Within a stratum pixels are taken in order of their own benefit
+    (from ``value_layers``, densities per hectare), so the best pixels of a value
+    bin are treated first. With ``compact_fill`` ("same_intervention" or
+    "any_intervention"), whole strata are written first and partly filled strata
+    grow outward from already treated pixels before benefit order.
+
+    Goal achievement is measured on the written pixels: area goals sum pixel
+    area and value goals sum each pixel's value (density x area), both times the
+    goal's counting multiplier.
     """
     _validate_raster_shapes(arr, land_types, pixel_areas_km2)
     if result.status != "optimal":
         raise ValueError("Only an optimal LP solution can be disaggregated.")
-    if any(array.shape != arr.shape for array in (planning_units.unit_ids,)):
+    if planning_units.unit_ids.shape != arr.shape:
         raise ValueError("Planning-unit IDs do not match the ARR raster.")
+    if planning_units.stratum_ids is None:
+        raise ValueError("Planning units need a stratum-ID raster.")
     if compact_fill not in (None, *ADJACENCY_MODES):
         raise ValueError(f"Unsupported compact fill mode: {compact_fill!r}.")
+    value_layers = dict(value_layers or {})
+    needed_layers = {
+        goal["_value_layer_id"]
+        for goal in (*model.goal_records, *model.objective_goals)
+        if goal["_value_layer_id"] is not None
+    }
+    missing = needed_layers - set(value_layers)
+    if missing:
+        raise ValueError(f"Missing value layers for allocation: {sorted(missing)}")
+    _validate_raster_shapes(arr, *(value_layers[k] for k in needed_layers))
+    # Value per km² of each pixel (layers hold densities per hectare).
+    densities = {
+        layer_id: np.where(
+            np.isfinite(value_layers[layer_id]), value_layers[layer_id], 0.0
+        ).ravel()
+        * 100.0
+        for layer_id in needed_layers
+    }
     intervention_rows = [_as_mapping(row) for row in interventions]
     intervention_by_id = {row["id"]: row for row in intervention_rows}
     intervention_codes = {
@@ -2046,11 +2454,12 @@ def build_allocation_arrays(
     }
     if len(intervention_codes) > np.iinfo(np.int32).max:
         raise ValueError("Too many interventions for the allocation raster.")
+    ranking = _ranking_keys(model, result)
 
     stratum_by_id = {int(row["stratum_id"]): row for row in planning_units.strata}
     if stratum_demands is None:
         demands = _disaggregate_by_tie_rule(
-            model, result.variable_values, planning_units.strata
+            model, result.variable_values, planning_units.strata, ranking
         )
     else:
         demands = {
@@ -2066,13 +2475,12 @@ def build_allocation_arrays(
     class_raster[outside] = arr_nodata
     intervention_raster[outside] = arr_nodata
     share_raster[outside] = arr_nodata
+    flat_areas = pixel_areas_km2.ravel()
     actual_by_variable: dict[tuple[int, str], float] = defaultdict(float)
     used = np.zeros(arr.shape, dtype=bool)
-    pixel_index = None
-    if planning_units.stratum_ids is not None:
-        pixel_index = _stratum_pixel_index(
-            planning_units.stratum_ids, pixel_areas_km2, len(planning_units.strata)
-        )
+    pixel_index = _stratum_pixel_index(
+        planning_units.stratum_ids, pixel_areas_km2, len(planning_units.strata)
+    )
 
     def is_partial(item) -> bool:
         (stratum_id, _), target_area = item
@@ -2090,7 +2498,10 @@ def build_allocation_arrays(
     # stratum of the same group and intervention, then topped up at the end, so
     # whole-pixel rounding loses at most one pixel per group and intervention.
     carry: dict[tuple[int, str], float] = defaultdict(float)
-    actual_by_pair: dict[tuple[int, str], float] = defaultdict(float)
+    # Written area (key None) and value per layer, by (group, intervention).
+    measured: dict[tuple[int, str], dict[Optional[str], float]] = defaultdict(
+        lambda: defaultdict(float)
+    )
     running_cost = [0.0]
 
     def unit_cost(stratum_id: int, intervention_id: str) -> float:
@@ -2099,54 +2510,59 @@ def build_allocation_arrays(
         ) * float(stratum_by_id[stratum_id].get("cost_multiplier", 1.0))
 
     def unused_positions(stratum_id: int) -> np.ndarray:
-        stratum = stratum_by_id[stratum_id]
-        if pixel_index is not None:
-            order, starts, _, _ = pixel_index
-            positions = order[starts[stratum_id] : starts[stratum_id + 1]]
-            return positions[~used.ravel()[positions]]
-        candidates = (
-            (planning_units.unit_ids == int(stratum["unit_id"]))
-            & (arr == int(stratum["arr_class"]))
-            & (land_types == int(stratum["land_type"]))
-            & (planning_units.priority_bands == int(stratum["priority_band"]))
-            & planning_units.eligible_mask
-            & ~used
-        )
-        return np.flatnonzero(candidates)
+        order, starts, _, _ = pixel_index
+        positions = order[starts[stratum_id] : starts[stratum_id + 1]]
+        return positions[~used.ravel()[positions]]
+
+    def pixel_keys(positions: np.ndarray, pair: tuple[int, str]) -> list[np.ndarray]:
+        keys = []
+        for key in ranking:
+            total = np.zeros(positions.size)
+            for layer_id, factor, by_pair in key:
+                multiplier = by_pair.get(pair)
+                if not multiplier:
+                    continue
+                density = 1.0 if layer_id is None else densities[layer_id][positions]
+                total = total + factor * multiplier * density
+            keys.append(total)
+        return keys
 
     def fill(stratum_id: int, intervention_id: str, target_area: float, compact):
         stratum = stratum_by_id[stratum_id]
         positions = unused_positions(stratum_id)
         if positions.size == 0:
             return target_area
-        if priority_scores is not None and int(stratum["priority_band"]) > 0:
-            scores = priority_scores[int(stratum["arr_class"]) - 1].ravel()[positions]
-        else:
-            scores = np.zeros(positions.size)
+        pair = (group_of_stratum.get(stratum_id, -1), intervention_id)
+        keys = pixel_keys(positions, pair)
         if compact:
             treated = (
                 intervention_raster == intervention_codes[intervention_id]
                 if compact_fill == "same_intervention"
                 else used
             )
-            positions = _compact_order(positions, arr.shape, treated, scores)
+            positions = _compact_order(positions, arr.shape, treated, keys)
         else:
-            positions = positions[np.lexsort((positions, -scores))]
+            positions = positions[
+                np.lexsort((positions, *[-key for key in reversed(keys)]))
+            ]
         remaining = target_area
         tolerance = 1e-9 * max(1.0, target_area)
+        cost = unit_cost(stratum_id, intervention_id)
+        totals = measured[pair]
         for position in positions:
-            area = float(pixel_areas_km2.ravel()[position])
-            if area <= remaining + tolerance:
+            area = float(flat_areas[position])
+            # A pixel short of the demand by solver noise (0.1% of it) is written.
+            if area <= remaining + max(tolerance, 1e-3 * area):
                 used.ravel()[position] = True
                 class_raster.ravel()[position] = int(stratum["arr_class"])
                 intervention_raster.ravel()[position] = intervention_codes[
                     intervention_id
                 ]
                 actual_by_variable[(stratum_id, intervention_id)] += area
-                actual_by_pair[
-                    (group_of_stratum.get(stratum_id, -1), intervention_id)
-                ] += area
-                running_cost[0] += area * unit_cost(stratum_id, intervention_id)
+                totals[None] += area
+                for layer_id, density in densities.items():
+                    totals[layer_id] += area * float(density[position])
+                running_cost[0] += area * cost
                 remaining -= area
             if remaining <= tolerance:
                 break
@@ -2182,49 +2598,55 @@ def build_allocation_arrays(
             group_index, intervention_id, remaining
         )
 
-    # Goal coefficients per (group, intervention), for whole-pixel goal checks.
-    goal_pairs: dict[str, dict[tuple[int, str], float]] = {}
-    for goal in model.goal_records:
-        ids = set(goal.get("intervention_ids", ()))
+    def pairs_of(goal: Mapping[str, Any], field: str) -> dict[tuple[int, str], float]:
         pairs: dict[tuple[int, str], float] = {}
-        for variable_index, coefficient in model.goal_rows[goal["id"]][
-            "coefficients"
-        ].items():
-            if coefficient <= 0:
-                continue
-            variable = model.variable_records[variable_index]
-            if variable["intervention_id"] in ids:
+        for variable_index, number in goal[field].items():
+            if number > 0:
+                variable = model.variable_records[variable_index]
                 pairs[(variable["group_index"], variable["intervention_id"])] = float(
-                    coefficient
+                    number
                 )
-        goal_pairs[goal["id"]] = pairs
+        return pairs
 
-    def goal_achieved(goal_id: str) -> float:
+    goal_multipliers = {
+        goal["id"]: pairs_of(goal, "_multipliers")
+        for goal in (*model.goal_records, *model.objective_goals)
+    }
+    goal_coefficients = {
+        goal["id"]: pairs_of(goal, "_coefficients") for goal in model.goal_records
+    }
+
+    def goal_achieved(goal: Mapping[str, Any]) -> float:
+        layer_id = goal["_value_layer_id"]
         return sum(
-            coefficient * actual_by_pair.get(pair, 0.0)
-            for pair, coefficient in goal_pairs[goal_id].items()
+            multiplier * measured[pair][layer_id] if pair in measured else 0.0
+            for pair, multiplier in goal_multipliers[goal["id"]].items()
         )
 
     # Whole-pixel rounding can leave an at-least goal short by a fraction of a
     # pixel per contributing group. Round up by whole pixels where that keeps
     # at-most goals and any budget satisfied; the extra cost is reported.
-    lp_shortfall = {row["id"]: row["shortfall_km2"] for row in result.goals}
+    lp_shortfall = {row["id"]: row["shortfall"] for row in result.goals}
     pixel_step = float(np.max(pixel_areas_km2[~outside])) if (~outside).any() else 0.0
     at_most_goals = [
         goal for goal in model.goal_records if goal.get("direction") == "at_most"
     ]
+    budgeted = model.budget is not None and model.objective in (
+        "best_progress",
+        "max_benefit",
+    )
     for goal in model.goal_records:
         if goal.get("direction", "at_least") != "at_least" or pixel_step <= 0:
             continue
         if lp_shortfall.get(goal["id"], 0.0) > 1e-8:
             continue
-        target = float(goal["_target_km2"])
+        target = float(goal["_target"])
         tried: set[tuple[int, str]] = set()
-        while goal_achieved(goal["id"]) + 1e-8 < target:
+        while goal_achieved(goal) + 1e-8 * max(1.0, abs(target)) < target:
             candidates = sorted(
                 (
                     pair
-                    for pair in goal_pairs[goal["id"]]
+                    for pair in goal_coefficients[goal["id"]]
                     if pair not in tried and pair[0] >= 0
                 ),
                 key=lambda pair: (-carry.get(pair, 0.0), pair),
@@ -2235,23 +2657,23 @@ def build_allocation_arrays(
             tried.add(pair)
             group_index, intervention_id = pair
             if any(
-                goal_achieved(other["id"])
-                + goal_pairs[other["id"]].get(pair, 0.0) * pixel_step
-                > float(other["_target_km2"]) + 1e-8
+                goal_achieved(other)
+                + goal_coefficients[other["id"]].get(pair, 0.0) * pixel_step
+                > float(other["_target"]) + 1e-8 * max(1.0, abs(other["_target"]))
                 for other in at_most_goals
-                if pair in goal_pairs[other["id"]]
+                if pair in goal_coefficients[other["id"]]
             ):
                 continue
-            if model.budget is not None and model.objective == "best_progress":
+            if budgeted:
                 worst = max(
                     unit_cost(int(s), intervention_id)
                     for s in model.group_records[group_index]["source_stratum_ids"]
                 )
                 if running_cost[0] + worst * pixel_step > float(model.budget) + 1e-8:
                     continue
-            before = actual_by_pair.get(pair, 0.0)
+            before = measured[pair][None]
             fill_group(group_index, intervention_id, pixel_step)
-            if actual_by_pair.get(pair, 0.0) > before:
+            if measured[pair][None] > before:
                 carry[pair] = 0.0
                 tried.discard(pair)
 
@@ -2259,7 +2681,7 @@ def build_allocation_arrays(
     in_unit = unit_ids >= 0
     if in_unit.any():
         n_units = int(unit_ids[in_unit].max()) + 1
-        areas = pixel_areas_km2.ravel().astype(np.float64)
+        areas = flat_areas.astype(np.float64)
         unit_areas = np.bincount(unit_ids[in_unit], areas[in_unit], minlength=n_units)
         treated = in_unit & used.ravel()
         treated_areas = np.bincount(
@@ -2275,53 +2697,54 @@ def build_allocation_arrays(
         )
         share_raster.ravel()[used_positions] = np.round(shares).astype(np.int32)
 
-    actual_cost = 0.0
-    actual_by_group_intervention: dict[tuple[int, str], float] = defaultdict(float)
-    for (stratum_id, intervention_id), actual_area in actual_by_variable.items():
-        stratum = stratum_by_id[stratum_id]
-        multiplier = float(stratum.get("cost_multiplier", 1.0))
-        actual_cost += (
-            actual_area
-            * float(intervention_by_id[intervention_id].get("relative_cost_per_km2", 1))
-            * multiplier
-        )
-        actual_by_group_intervention[
-            (group_of_stratum[stratum_id], intervention_id)
-        ] += actual_area
+    actual_cost = sum(
+        area * unit_cost(stratum_id, intervention_id)
+        for (stratum_id, intervention_id), area in actual_by_variable.items()
+    )
 
     goal_results = []
     for goal in model.goal_records:
-        achieved = 0.0
-        coefficients = model.goal_rows[goal["id"]]["coefficients"]
-        for variable_index, variable in enumerate(model.variable_records):
-            if variable["intervention_id"] not in set(goal.get("intervention_ids", ())):
-                continue
-            group_index = variable["group_index"]
-            coefficient = coefficients.get(variable_index, 0.0)
-            if coefficient <= 0:
-                continue
-            group = model.group_records[group_index]
-            allocated = actual_by_group_intervention.get(
-                (group_index, variable["intervention_id"]), 0.0
-            )
-            achieved += allocated * coefficient
-        target = float(goal["_target_km2"])
+        achieved = goal_achieved(goal)
+        target = float(goal["_target"])
         direction = goal.get("direction", "at_least")
+        tolerance = 1e-8 * max(1.0, abs(target))
         satisfied = (
-            achieved + 1e-8 >= target
+            achieved + tolerance >= target
             if direction == "at_least"
-            else achieved <= target + 1e-8
+            else achieved <= target + tolerance
         )
         goal_results.append(
             {
                 "id": goal["id"],
                 "name": goal.get("name", goal["id"]),
-                "target_km2": target,
-                "achieved_km2": achieved,
-                "shortfall_km2": max(0.0, target - achieved)
+                "measure": "area" if goal["_value_layer_id"] is None else "value",
+                "value_layer_id": goal["_value_layer_id"],
+                "direction": direction,
+                "target": target,
+                "achieved": achieved,
+                "shortfall": max(0.0, target - achieved)
                 if direction == "at_least"
                 else 0.0,
                 "satisfied": satisfied,
+            }
+        )
+    lp_objectives = {row["id"]: row for row in result.objectives}
+    objective_results = []
+    for goal in model.objective_goals:
+        value = goal_achieved(goal)
+        best = lp_objectives.get(goal["id"], {}).get("best")
+        objective_results.append(
+            {
+                "id": goal["id"],
+                "name": goal.get("name", goal["id"]),
+                "direction": goal.get("direction"),
+                "value_layer_id": goal["_value_layer_id"],
+                "weight": goal["_weight"],
+                "value": value,
+                "best": best,
+                "share_of_best": value / best
+                if best is not None and abs(best) > 1e-12
+                else None,
             }
         )
     summary = {
@@ -2330,9 +2753,11 @@ def build_allocation_arrays(
         else "whole_pixel_gap",
         "lp_cost": result.objective_cost,
         "actual_cost": actual_cost,
-        "lp_preference_score": result.preference_score,
+        "lp_benefit": result.benefit,
         "lp_goals": result.goals,
+        "lp_objectives": result.objectives,
         "goals": goal_results,
+        "objectives": objective_results,
         "whole_pixel_feasible": all(row["satisfied"] for row in goal_results),
         "intervention_codes": intervention_codes,
         "allocation_area_km2": float(np.sum(pixel_areas_km2[used])),
@@ -2354,7 +2779,7 @@ def write_allocation(
     interventions: Sequence[Any],
     geotransform: tuple,
     projection: str,
-    priority_scores: Optional[np.ndarray] = None,
+    value_layers: Optional[Mapping[str, np.ndarray]] = None,
     arr_nodata: int = -32768,
     stratum_demands: Optional[Mapping[tuple[int, str], float]] = None,
     compact_fill: Optional[str] = None,
@@ -2371,7 +2796,7 @@ def write_allocation(
         model,
         result,
         interventions,
-        priority_scores=priority_scores,
+        value_layers=value_layers,
         arr_nodata=arr_nodata,
         stratum_demands=stratum_demands,
         compact_fill=compact_fill,
@@ -2416,8 +2841,8 @@ def optimize_allocation(
     projection: str,
     output_path: str,
     land_types: Optional[np.ndarray] = None,
-    priority_scores: Optional[np.ndarray] = None,
-    priority_coverage: Optional[np.ndarray] = None,
+    value_layers: Optional[Mapping[str, np.ndarray]] = None,
+    exclusion_mask: Optional[np.ndarray] = None,
     region_masks: Optional[Mapping[str, np.ndarray]] = None,
     goal_regions: Optional[Sequence[Mapping[str, Any]]] = None,
     risk_values: Optional[np.ndarray] = None,
@@ -2425,12 +2850,16 @@ def optimize_allocation(
     settings: Optional[Any] = None,
     arr_nodata: int = -32768,
     land_type_nodata: Optional[int] = None,
-    score_nodata: Optional[float] = None,
     killed_callback=None,
     progress_callback=None,
     land_cover_scope: Optional[np.ndarray] = None,
 ) -> Tuple[dict[str, Any], Optional[str]]:
-    """Build units, solve, and write an allocation for aligned raster arrays."""
+    """Build units, solve, and write an allocation for aligned raster arrays.
+
+    ``value_layers`` maps value-layer IDs to per-hectare density arrays (NaN for
+    nodata). Only layers referenced by a goal are used; pixels lacking a value in
+    any of them are ineligible. ``exclusion_mask`` marks plan-level exclusions.
+    """
     run_started = time.monotonic()
     setting_values = _as_mapping(settings) if settings is not None else {}
     compactness = setting_values.get("compactness", "standard")
@@ -2466,6 +2895,23 @@ def optimize_allocation(
         raise ValueError("Land-type values must match the ARR raster.")
     if land_cover_scope is not None and land_cover_scope.shape != arr.shape:
         raise ValueError("Land-cover scope values must match the ARR raster.")
+    if exclusion_mask is not None and exclusion_mask.shape != arr.shape:
+        raise ValueError("The exclusion mask must match the ARR raster.")
+    referenced_layers = {
+        _as_mapping(goal).get("value_layer_id")
+        for goal in goals
+        if not _as_mapping(goal).get("note_only")
+    } - {None, ""}
+    unknown_layers = referenced_layers - set(value_layers or {})
+    if unknown_layers:
+        raise ValueError(
+            f"Goals reference value layers that were not supplied: "
+            f"{sorted(unknown_layers)}"
+        )
+    used_value_layers = {
+        layer_id: np.asarray(value_layers[layer_id], dtype=np.float64)
+        for layer_id in sorted(referenced_layers)
+    }
     scoped_interventions, scoped_goals, compiled_scope_masks = compile_scope_masks(
         interventions,
         goals,
@@ -2478,7 +2924,7 @@ def optimize_allocation(
         scope_id = goal.get("_scope_id")
         if scope_id is None:
             continue
-        amount = float(goal.get("amount", 0))
+        amount = float(goal.get("amount") or 0)
         unit = goal.get("unit", "km2")
         if unit == "ha":
             target_km2 = amount / 100.0
@@ -2487,17 +2933,15 @@ def optimize_allocation(
         elif unit == "custom":
             target_km2 = amount * float(goal.get("hectares_per_unit") or 0) / 100.0
         elif unit == "percent_region":
-            target_km2 = amount / 100.0 * float(
-                np.sum(
-                    pixel_areas_km2[compiled_scope_masks[scope_id]]
-                )
+            target_km2 = (
+                amount
+                / 100.0
+                * float(np.sum(pixel_areas_km2[compiled_scope_masks[scope_id]]))
             )
         else:
             target_km2 = 0.0
         if target_km2 > 0:
-            scope_goal_regions.append(
-                {"region_id": scope_id, "target_km2": target_km2}
-            )
+            scope_goal_regions.append({"region_id": scope_id, "target_km2": target_km2})
     for request in goal_regions or ():
         region_id = request.get("region_id")
         if region_id in (region_masks or {}):
@@ -2509,8 +2953,7 @@ def optimize_allocation(
         arr=arr,
         pixel_areas_km2=pixel_areas_km2,
         land_types=land_types,
-        priority_scores=priority_scores,
-        priority_coverage=priority_coverage,
+        value_layers=used_value_layers,
         region_masks=planning_region_masks,
         goal_regions=scope_goal_regions,
         risk_values=risk_values,
@@ -2519,7 +2962,8 @@ def optimize_allocation(
         cell_size_km=setting_values.get("planning_unit_size_km"),
         arr_nodata=arr_nodata,
         land_type_nodata=land_type_nodata,
-        score_nodata=score_nodata,
+        exclusion_mask=exclusion_mask,
+        value_bins=int(setting_values.get("value_bins", DEFAULT_VALUE_BINS)),
     )
     if progress_callback:
         progress_callback(20.0)
@@ -2537,6 +2981,10 @@ def optimize_allocation(
         objective=setting_values.get("objective", "min_cost"),
         budget=setting_values.get("budget"),
         region_areas_km2=region_areas,
+        combination=setting_values.get("objective_combination", "weighted"),
+        tolerance=float(
+            setting_values.get("objective_tolerance", DEFAULT_OBJECTIVE_TOLERANCE)
+        ),
     )
     if progress_callback:
         progress_callback(30.0)
@@ -2558,9 +3006,15 @@ def optimize_allocation(
         "elapsed_seconds": result.elapsed_seconds,
         "cost_lp": result.objective_cost,
         "weighted_shortfall_lp": result.weighted_shortfall,
-        "priority_preference_lp": result.preference_score,
+        "benefit_lp": result.benefit,
+        "objectives_lp": result.objectives,
+        "stages": [
+            {"kind": stage["kind"], "name": stage["name"], "value": stage["value"]}
+            for stage in result.stages
+        ],
         "goals_lp": result.goals,
         "capacity_checks": model.goal_rows.get("_capacities", []),
+        "warnings": list(model.warnings),
         "settings": {
             "planning_unit_target_cells": int(
                 setting_values.get("planning_unit_target_cells", 500_000)
@@ -2576,6 +3030,10 @@ def optimize_allocation(
             "threads": setting_values.get("threads", 0),
             "compactness": compactness,
             "compactness_adjacency": adjacency_mode,
+            "objective_combination": model.combination,
+            "objective_tolerance": model.tolerance,
+            "value_bins": int(setting_values.get("value_bins", DEFAULT_VALUE_BINS)),
+            "budget": model.budget,
         },
         "planning_units": {
             "n_units": int(np.max(planning_units.unit_ids) + 1)
@@ -2586,7 +3044,9 @@ def optimize_allocation(
             "eligible_area_km2": float(
                 np.sum(pixel_areas_km2[planning_units.eligible_mask])
             ),
-            "priority_available": planning_units.priority_available,
+            "excluded_area_km2": planning_units.excluded_area_km2,
+            "value_nodata_area_km2": planning_units.value_nodata_area_km2,
+            "value_bins": planning_units.value_bins,
         },
     }
     if result.status != "optimal":
@@ -2640,12 +3100,16 @@ def optimize_allocation(
         interventions=interventions,
         geotransform=geotransform,
         projection=projection,
-        priority_scores=priority_scores,
+        value_layers=used_value_layers,
         arr_nodata=arr_nodata,
         stratum_demands=stratum_demands,
         compact_fill=None if compactness == "off" else adjacency_mode,
         patch_min_area_km2=float(setting_values.get("patch_min_area_km2", 1.0)),
     )
+    if model.budget is not None:
+        allocation_report["unspent_budget"] = max(
+            0.0, float(model.budget) - allocation_report["actual_cost"]
+        )
     report["allocation"] = allocation_report
     report["status"] = allocation_report["status"]
     if progress_callback:

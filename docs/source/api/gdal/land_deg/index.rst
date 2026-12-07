@@ -14,7 +14,7 @@ te_algorithms.gdal.land_deg
    ldn_planning
    ldn_planning_inputs
    ldn_planning_report
-   ldn_priority
-   ldn_priority_inputs
+   ldn_optimization
+   ldn_value_layers
    models
    worker

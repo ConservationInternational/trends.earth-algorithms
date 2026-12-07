@@ -198,16 +198,23 @@ def test_saved_plan_comparison_uses_geojson_jurisdiction_checksums(tmp_path):
 
 
 def test_reports_preserve_shapes_and_escape_formulas(tmp_path):
-    path = tmp_path / "priority"
-    summary = {"nested": {"=formula": "=1+1"}}
-    params = {"criteria": [{"name": "=2+2"}]}
-    result = report.save_priority_reports(path, summary, params)
-    assert json.loads(path.with_suffix(".json").read_text()) == result
-    workbook = load_workbook(path.with_suffix(".xlsx"))
-    assert workbook.sheetnames == ["Planning priorities", "Settings and provenance"]
-    assert workbook.worksheets[0]["B2"].value == "=1+1"
-    assert workbook.worksheets[0]["B2"].data_type == "s"
-    assert workbook.worksheets[1]["B2"].data_type == "s"
+    optimization = {
+        "status": "optimal",
+        "allocation": {
+            "goals": [{"name": "=1+1", "measure": "area", "target": 1}],
+            "objectives": [
+                {"name": "=2+2", "measure": "value", "value_layer_id": "soc"}
+            ],
+        },
+    }
+    report.save_ldn_planning_excel(
+        tmp_path / "optimization.xlsx", optimization_summary=optimization
+    )
+    sheet = load_workbook(tmp_path / "optimization.xlsx")["LDN Plan"]
+    names = [cell for row in sheet.iter_rows() for cell in row if cell.value]
+    formulas = [cell for cell in names if str(cell.value).startswith("=")]
+    assert [cell.value for cell in formulas] == ["=1+1", "=2+2"]
+    assert all(cell.data_type == "s" for cell in formulas)
     comparison = {
         "metrics": [{"metric": "gain", "previous": 1, "current": 3, "difference": 2}],
         "note": "Planning estimates",
