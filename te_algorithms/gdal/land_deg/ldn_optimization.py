@@ -2126,7 +2126,7 @@ def improve_compactness(
                 {
                     "kind": stage["kind"],
                     "name": stage["name"],
-                    "optimum": value,
+                    "attained_value": value,
                     "maximum": maximum,
                     "slack_allowance": slack_allowance,
                 }
