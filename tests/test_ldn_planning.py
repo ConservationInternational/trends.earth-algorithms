@@ -703,7 +703,12 @@ class TestReportWriter(unittest.TestCase):
             "comma.csv": '\ufeff"Value","Class name"\n1,"Tree, covered"\n2,Crop\n',
             "tab.txt": "# legend\n1\tTree, covered\n2\tCrop\n",
             "space.txt": "Code Description\n1  Tree, covered\n2 Crop\n",
-            "semicolon.csv": "name;value\nTree, covered;1\nCrop;2\n",
+            "semicolon.csv": "id;legend\n1;Tree, covered\n2;Crop\n",
+            "extra_columns.csv": (
+                "eco_code,eco_title,group,group_title\r\n"
+                '1,"Tree, covered",7,"Woody, mixed"\r\n2,Crop,8,Agriculture\r\n'
+            ),
+            "unquoted.csv": "1,Tree, covered\n2,Crop\n",
             "qgis.txt": (
                 "# QGIS Generated Color Map Export File\nINTERPOLATION:DISCRETE\n"
                 "1,0,128,0,255,Tree, covered\n2,255,255,0,255,Crop\n"
@@ -718,6 +723,10 @@ class TestReportWriter(unittest.TestCase):
         for text in ("Forest\nCrop\n", "1,Forest\n1,Crop\n", ""):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 zones.parse_class_key(key("bad.csv", text))
+        with self.assertRaisesRegex(ValueError, "double quotes"):
+            zones.parse_class_key(
+                key("bad.csv", "code,name,group\n1,Tree, covered,7\n2,Crop,8\n")
+            )
 
         values = np.where(np.arange(100).reshape(10, 10) < 50, 1, 2).astype(np.int16)
         cover = os.path.join(self.tmpdir, "cover.tif")

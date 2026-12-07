@@ -391,8 +391,6 @@ def _approx_band_max(path: str, band_index: int) -> int:
 
 CLASS_KEY_EXTENSIONS = (".csv", ".txt")
 _KEY_DELIMITERS = ("\t", ",", ";", "|")
-_KEY_CODE_HEADERS = ("value", "code", "class_id", "classid", "id", "class", "pixel")
-_KEY_NAME_HEADERS = ("name", "label", "class_name", "classname", "description", "desc")
 
 
 def find_class_key_path(raster_path: str) -> Optional[str]:
@@ -446,62 +444,44 @@ def _key_rows(lines: List[str], delimiter: Optional[str]) -> List[List[str]]:
     ]
 
 
-def _header_column(header: List[str], candidates, exclude=None) -> Optional[int]:
-    lowered = [field.strip().lower().replace(" ", "_") for field in header]
-    for candidate in candidates:
-        if candidate in lowered and lowered.index(candidate) != exclude:
-            return lowered.index(candidate)
-    return None
-
-
 def _key_layout(rows: List[List[str]]):
-    """Return ``(header, data_rows, code_column, name_column, joins_rest)``.
+    """Return ``(header, data_rows, joins_rest)`` or ``None``.
 
-    ``joins_rest`` means the name is every field from ``name_column`` on
-    (unquoted QGIS colour-map labels may contain the delimiter).  Returns
-    ``None`` when ``rows`` do not form a key.
+    The class code is always the first column and the class name the
+    second; the first row is a header when its first field is not an
+    integer.  ``joins_rest`` means the name is every field from the second
+    column on (unquoted names containing the delimiter in two-column keys)
+    or from the sixth column on (QGIS colour-map exports).
     """
     if not rows or not rows[0]:
         return None
-    header = None
-    code_column = 0
-    first_code = _header_column(rows[0], _KEY_CODE_HEADERS)
-    if first_code is not None or _key_code(rows[0][0]) is None:
-        header = rows[0]
-        code_column = first_code or 0
+    header = rows[0] if _key_code(rows[0][0]) is None else None
     data = rows[1:] if header else rows
-    if not data or any(
-        len(row) < 2 or code_column >= len(row) or _key_code(row[code_column]) is None
-        for row in data
-    ):
+    if not data or any(len(row) < 2 or _key_code(row[0]) is None for row in data):
         return None
-    name_column = None
-    joins_rest = False
-    if header:
-        name_column = _header_column(header, _KEY_NAME_HEADERS, exclude=code_column)
-        if name_column is None:
-            name_column = 1 if code_column == 0 else 0
     # QGIS colour-map exports use "value,red,green,blue,alpha,label".
-    elif len(data[0]) >= 6 and all(
-        _key_code(field) is not None for field in data[0][:5]
+    if (
+        header is None
+        and len(data[0]) >= 6
+        and all(_key_code(field) is not None for field in data[0][:5])
     ):
-        name_column = 5
-        joins_rest = True
-    else:
-        name_column = 1
-    return header, data, code_column, name_column, joins_rest
+        return header, data, 5
+    columns = len(header) if header else min(len(row) for row in data)
+    return header, data, 1 if columns == 2 else None
 
 
 def parse_class_key(key_path: str) -> Dict[int, str]:
     """Parse a class key file mapping raster class codes to names.
 
-    Each data row holds an integer class code and a class name.  Fields may
-    be separated by tabs, commas, semicolons, pipes or whitespace (in which
-    case everything after the code is the name, so names may contain
-    spaces).  Quoted fields, a UTF-8 byte-order mark, ``#`` comments, a
-    header row (e.g. ``Value,Name``; header names can put the code in any
-    column) and QGIS colour-map exports (``value,red,green,blue,alpha,label``)
-    are supported.
+    The first column holds the integer class code and the second the class
+    name; any further columns are ignored, and column names do not matter.
+    An optional header row is detected because its first field is not a
+    number.  Fields may be separated by tabs, commas, semicolons, pipes or
+    whitespace (with whitespace, everything after the code is the name).
+    Names containing the delimiter must be quoted (``1,"Forest, dense"``),
+    as spreadsheet programs do when saving CSV, unless the key has only two
+    columns.  A UTF-8 byte-order mark, ``#`` comments and QGIS colour-map
+    exports (``value,red,green,blue,alpha,label``) are also supported.
 
     Raises:
         ValueError: if the file has no usable rows, a row cannot be parsed,
@@ -532,25 +512,36 @@ def parse_class_key(key_path: str) -> Dict[int, str]:
             break
     if layout is None:
         raise ValueError(
-            f"Could not read class key {key_path}. Each row must contain an "
-            "integer class code and a class name."
+            f"Could not read class key {key_path}. Put the integer class code "
+            "in the first column and the class name in the second, one class "
+            "per row, separated by a comma, tab, semicolon or space."
         )
 
-    header, rows, code_column, name_column, joins_rest = layout
+    header, rows, joins_rest = layout
+    columns = len(header) if header else None
     source_lines = lines[1:] if header else lines
     names: Dict[int, str] = {}
     for line_number, (row, source) in enumerate(
         zip(rows, source_lines), start=2 if header else 1
     ):
-        if name_column >= len(row) or not row[name_column].strip():
+        if joins_rest is None and columns is not None and len(row) != columns:
+            raise ValueError(
+                f"Class key {key_path} row {line_number} has {len(row)} "
+                f"columns but the header has {columns}. Put class names that "
+                'contain the delimiter in double quotes, e.g. 1,"Forest, dense".'
+            )
+        if joins_rest is None:
+            name = row[1]
+        elif delimiter is None or len(row) == joins_rest + 1:
+            name = row[joins_rest]
+        else:
+            name = source.split(delimiter, joins_rest)[joins_rest]
+        name = name.strip().strip("\"'").strip()
+        if not name:
             raise ValueError(
                 f"Class key {key_path} row {line_number} has no class name."
             )
-        code = _key_code(row[code_column])
-        if joins_rest:
-            name = source.split(delimiter, name_column)[name_column].strip("\"' ")
-        else:
-            name = row[name_column].strip()
+        code = _key_code(row[0])
         if names.get(code, name) != name:
             raise ValueError(
                 f"Class key {key_path} gives class {code} two names: "
