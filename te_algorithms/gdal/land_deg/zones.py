@@ -364,31 +364,6 @@ def resolve_zone_ids(
 # ---------------------------------------------------------------------------
 
 
-def _approx_band_max(path: str, band_index: int) -> int:
-    """Fast approximate maximum absolute class value for a raster band.
-
-    Uses cached/overview statistics when available; falls back to an
-    approximate scan (GDAL samples the raster rather than reading all pixels).
-    Always returns at least 1.
-    """
-    ds = gdal.Open(str(path))
-    if ds is None:
-        return 1
-    band = ds.GetRasterBand(band_index)
-    # Try metadata-cached stats first (instant)
-    stats = band.GetStatistics(True, False)  # approxOK=True, force=False
-    max_val = abs(stats[1]) if stats and stats[1] != 0 else 0
-    if max_val == 0:
-        # Approximate computation â€” uses overviews/subsampling (fast)
-        try:
-            stats = band.ComputeStatistics(True)
-            max_val = abs(stats[1])
-        except RuntimeError:
-            max_val = 0
-    del ds
-    return max(int(max_val), 1)
-
-
 CLASS_KEY_EXTENSIONS = (".csv", ".txt")
 _KEY_DELIMITERS = ("\t", ",", ";", "|")
 
@@ -603,9 +578,11 @@ def create_zones(
          in-memory (MEM) dataset via ``gdal.Warp``.  Each warp is a
          self-contained, stateless operation — no VRT file, no GDAL
          block-cache re-read, no Windows caching artefact.
-       - The combined class-value encoding is computed in NumPy and zone
+       - Unique per-pixel tuples of class values are found in NumPy and zone
          IDs are assigned **incrementally** (new combinations get the next
          sequential ID as they are first encountered in the forward pass).
+         Tuples are exact, so any class values (including 0 and negative
+         values) are kept distinct.
        - The zone block is written to the output GeoTIFF immediately.
        Because zone IDs are assigned in first-occurrence order rather than
        a global sort, the sidecar key is built at the end from the
@@ -702,25 +679,14 @@ def create_zones(
     if killed_callback and killed_callback():
         return str(output_path), {}, []
 
-    # ── Nodata values from source rasters ───────────────────────────────────
     n = len(raster_paths)
-    nodata_values: List[int] = []
-    for path, bidx in zip(raster_paths, band_indices):
-        src_ds = gdal.Open(str(path))
-        nd = src_ds.GetRasterBand(bidx).GetNoDataValue() if src_ds else None
-        del src_ds
-        nodata_values.append(int(nd) if nd is not None else NODATA)
-
-    # ── Approximate multiplier from band statistics (fast) ──────────────────
-    max_vals = [_approx_band_max(p, b) for p, b in zip(raster_paths, band_indices)]
-    multiplier = max(max(max_vals), 1) + 1
 
     if progress_callback:
         progress_callback(10.0)
 
     # ── Adaptive block height ────────────────────────────────────────────────
-    # Budget ~200 MB peak per block (n+1 int64 arrays + 1 int32 + 1 bool).
-    bytes_per_pixel = (n + 1) * 8 + 4 + 1
+    # Budget ~200 MB peak per block (2n float64/int64 arrays + codes + 1 int32 + 1 bool).
+    bytes_per_pixel = 2 * n * 8 + 3 * 8 + 4 + 1
     target_rows = max(1, int(200 * 1_000_000 / max(xsize * bytes_per_pixel, 1)))
     zone_block_rows = min(target_rows, ysize, 256)
     n_blocks = math.ceil(ysize / zone_block_rows)
@@ -745,8 +711,11 @@ def create_zones(
     # Zone IDs are assigned incrementally as new combinations are first
     # encountered.  Each source block is read exactly once via a fresh
     # gdal.Warp-to-MEM call, which is stateless and always returns correct
-    # data regardless of GDAL block-cache state.
-    raw_to_seq: Dict[int, int] = {}
+    # data regardless of GDAL block-cache state.  Blocks are warped to
+    # Float64 with NaN as nodata: a class-valued nodata would make GDAL
+    # shift valid pixels that equal it (e.g. 0 -> 1 in a Byte raster whose
+    # out-of-range default nodata is clamped to 0), merging classes.
+    combo_to_id: Dict[Tuple[int, ...], int] = {}
     next_id = 1
     layer_names = [Path(p).stem for p in raster_paths]
 
@@ -760,13 +729,12 @@ def create_zones(
         blk_miny = out_gt[3] + out_gt[5] * (y_off + y_blk)
         blk_bounds = (out_gt[0], blk_miny, out_gt[0] + out_gt[1] * xsize, blk_maxy)
 
-        combined = np.zeros((y_blk, xsize), dtype=np.int64)
+        layers: List[np.ndarray] = []
         valid = np.ones((y_blk, xsize), dtype=bool)
 
-        for idx, (path, bidx, nd) in enumerate(
-            zip(raster_paths, band_indices, nodata_values)
-        ):
+        for path, bidx in zip(raster_paths, band_indices):
             # Fresh warp to MEM for this block — stateless, no caching issues.
+            # Source nodata (if any) is honoured and becomes NaN.
             mem_ds = gdal.Warp(
                 "",
                 str(path),
@@ -777,31 +745,39 @@ def create_zones(
                 dstSRS=ref_proj,
                 resampleAlg=gdal.GRA_NearestNeighbour,
                 srcBands=[bidx],
-                dstNodata=nd,
+                outputType=gdal.GDT_Float64,
+                dstNodata=float("nan"),
             )
-            if mem_ds is None:
-                valid[:] = False
-                continue
-            arr = mem_ds.GetRasterBand(1).ReadAsArray()
+            arr = None if mem_ds is None else mem_ds.GetRasterBand(1).ReadAsArray()
             del mem_ds
             if arr is None:
                 valid[:] = False
                 continue
-            arr = arr.astype(np.int64)
-            valid &= arr != nd
-            combined += arr * (multiplier ** (n - 1 - idx))
+            valid &= ~np.isnan(arr)
+            layers.append(arr)
 
-        # Assign sequential IDs to any new combinations in this block.
-        if np.any(valid):
-            for code in sorted(int(c) for c in np.unique(combined[valid])):
-                if code not in raw_to_seq:
-                    raw_to_seq[code] = next_id
-                    next_id += 1
-
-        # Write zone IDs for this block.
         zone_block = np.zeros((y_blk, xsize), dtype=np.int32)
-        for raw, seq in raw_to_seq.items():
-            zone_block[valid & (combined == raw)] = seq
+        if len(layers) == n and np.any(valid):
+            values = [layer[valid].astype(np.int64) for layer in layers]
+            del layers
+            # Exact 1-D combination codes (much faster than unique(axis=0)).
+            # Re-densifying after each layer keeps codes below the pixel
+            # count, so the mixed-radix product cannot overflow.
+            code = np.zeros(len(values[0]), dtype=np.int64)
+            for layer_values in values:
+                classes, index = np.unique(layer_values, return_inverse=True)
+                code = code * len(classes) + index.reshape(-1)
+                _, first, code = np.unique(code, return_index=True, return_inverse=True)
+                code = code.reshape(-1)
+            inverse = code
+            ids = np.empty(len(first), dtype=np.int32)
+            for i, pixel in enumerate(first):
+                combo = tuple(int(layer_values[pixel]) for layer_values in values)
+                if combo not in combo_to_id:
+                    combo_to_id[combo] = next_id
+                    next_id += 1
+                ids[i] = combo_to_id[combo]
+            zone_block[valid] = ids[inverse.reshape(-1)]
         out_band.WriteArray(zone_block, 0, y_off)
 
         block_reporter.update((blk_idx + 1) / n_blocks)
@@ -811,15 +787,9 @@ def create_zones(
     del out_band, out_ds
 
     # ── Build labels from accumulated mapping ────────────────────────────────
-    units: Dict[int, Dict[str, Any]] = {}
-    for raw, seq in raw_to_seq.items():
-        parts: List[int] = []
-        remainder = raw
-        for i in range(n):
-            div = multiplier ** (n - 1 - i)
-            parts.append(int(remainder // div))
-            remainder = remainder % div
-        units[seq] = zone_unit(parts, class_names)
+    units: Dict[int, Dict[str, Any]] = {
+        seq: zone_unit(list(combo), class_names) for combo, seq in combo_to_id.items()
+    }
     labels: Dict[int, str] = {zid: unit["label"] for zid, unit in units.items()}
 
     # ── Sidecar key ──────────────────────────────────────────────────────────

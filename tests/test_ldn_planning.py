@@ -757,6 +757,44 @@ class TestReportWriter(unittest.TestCase):
             {"Forest / Sandy loam": ["1", "3"], "Crop / Sandy loam": ["2", "3"]},
         )
 
+    def test_zones_keep_zero_class_without_nodata(self):
+        """A 0/1 Byte mask without nodata must keep both classes."""
+        from te_algorithms.gdal.land_deg import zones
+
+        cover = os.path.join(self.tmpdir, "cover.tif")
+        _write_raster(
+            np.where(np.arange(100).reshape(10, 10) < 50, 1, 900).astype(np.int16),
+            cover,
+        )
+        mask = os.path.join(self.tmpdir, "protected.tif")
+        ds = gdal.Translate(mask, cover, outputType=gdal.GDT_Byte, noData="none")
+        protected = np.zeros((10, 10), dtype=np.uint8)
+        protected[:, :3] = 1
+        band = ds.GetRasterBand(1)
+        band.WriteArray(protected)
+        band = ds = None
+        mask_ds = gdal.Open(mask)
+        self.assertIsNone(mask_ds.GetRasterBand(1).GetNoDataValue())
+        mask_ds = None
+        for name, text in (
+            ("cover.csv", "1,Forest\n900,Crop\n"),
+            ("protected.csv", "value,name\n0,Not protected\n1,Protected\n"),
+        ):
+            with open(os.path.join(self.tmpdir, name), "w", encoding="utf-8") as fh:
+                fh.write(text)
+
+        output = os.path.join(self.tmpdir, "zones.tif")
+        _path, labels, _names = zones.create_zones([mask, cover], output)
+        self.assertEqual(
+            sorted(labels.values()),
+            [
+                "Not protected / Crop",
+                "Not protected / Forest",
+                "Protected / Crop",
+                "Protected / Forest",
+            ],
+        )
+
 
 class TestBauScenarioComparison(unittest.TestCase):
     """Pure-Python tests for project_scenario_against_bau (no GDAL needed)."""
