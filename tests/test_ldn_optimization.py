@@ -508,6 +508,95 @@ def test_model_rejects_net_goals_without_bounded_risk():
         build_model(strata, [intervention], [goal])
 
 
+def test_percent_region_uses_the_full_selected_area_denominator():
+    model = build_model(
+        _value_strata(),
+        [_intervention()],
+        [_goal(amount=20, unit="percent_region")],
+        region_areas_km2={"national": 100},
+    )
+    goal = model.goal_records[0]
+    assert goal["_target"] == pytest.approx(20)
+    assert goal["_denominator_area_km2"] == pytest.approx(100)
+
+
+def test_percent_region_uses_scoped_area_when_goal_has_region_scope():
+    strata = _value_strata()
+    for stratum in strata:
+        stratum["region_ids"] = ("national", "west")
+    model = build_model(
+        strata,
+        [_intervention()],
+        [_goal(amount=20, unit="percent_region", _scope_id="west")],
+        region_areas_km2={"national": 100, "west": 40},
+    )
+    goal = model.goal_records[0]
+    assert goal["_target"] == pytest.approx(8)
+    assert goal["_denominator_area_km2"] == pytest.approx(40)
+
+
+def test_outcome_response_goal_and_shared_goal_area_are_reported():
+    arr = np.full((1, 4), 3, dtype=np.int16)
+    land = np.ones(arr.shape, dtype=np.int32)
+    areas = np.ones(arr.shape, dtype=np.float64)
+    intervention = {
+        **_intervention(),
+        "outcome_responses": {
+            "soc_gain": {
+                "value_per_ha": 0.1,
+                "unit": "t C",
+                "period": "by target year",
+            }
+        },
+    }
+    goals = [
+        _goal(amount=20, outcome_id="soc_gain", unit="outcome"),
+        _goal(id="area-target", amount=2, unit="km2"),
+    ]
+    units = build_planning_units(arr, areas, land_types=land, target_cells=1)
+    model = build_model(units.strata, [intervention], goals)
+    result = solve_model(model)
+    _classes, intervention_ids, _share, summary = build_allocation_arrays(
+        arr, land, areas, units, model, result, [intervention]
+    )
+    assert np.count_nonzero(intervention_ids == 1) == 2
+    assert summary["goals"][0]["achieved"] == pytest.approx(20)
+    assert summary["goals"][0]["unit"] == "t C"
+    assert summary["goal_overlaps"] == [
+        {
+            "goal_ids": ["restore-target", "area-target"],
+            "allocated_area_km2": pytest.approx(2),
+        }
+    ]
+
+
+def test_outcome_goal_rejects_selected_interventions_without_a_response():
+    intervention = {
+        **_intervention(),
+        "outcome_responses": {
+            "soc_gain": {
+                "value_per_ha": 0.1,
+                "unit": "t C",
+                "period": "by target year",
+            }
+        },
+    }
+    other = {
+        **_intervention(),
+        "id": "other",
+        "name": "Other",
+        "outcome_responses": {},
+    }
+    goal = _goal(
+        amount=10,
+        unit="outcome",
+        outcome_id="soc_gain",
+        intervention_ids=["restore", "other"],
+    )
+    with pytest.raises(ValueError, match="no 'soc_gain' response"):
+        build_model(_value_strata(), [intervention, other], [goal])
+
+
 def test_whole_pixel_writer_reports_realized_goal_and_objective_values():
     arr = np.full((1, 4), 3, dtype=np.int16)
     land = np.ones(arr.shape, dtype=np.int32)
@@ -668,9 +757,7 @@ def test_compactness_slack_can_trade_cost_for_boundary():
     areas = np.ones(arr.shape, dtype=np.float64)
     costs = np.ones(arr.shape, dtype=np.float64)
     costs[1:3, 1:3] = 2.0
-    units = build_planning_units(
-        arr, areas, cost_multipliers=costs, target_cells=10**9
-    )
+    units = build_planning_units(arr, areas, cost_multipliers=costs, target_cells=10**9)
     interventions = [_intervention()]
     model = build_model(units.strata, interventions, [_goal(amount=4)])
     result = solve_model(model)

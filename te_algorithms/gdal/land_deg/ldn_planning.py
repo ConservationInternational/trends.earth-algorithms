@@ -1622,6 +1622,8 @@ def apply_allocation_scenario(
     land_type_path: Optional[str] = None,
     land_type_band_index: int = 1,
     land_type_labels: Optional[Dict[int, str]] = None,
+    land_cover_path: Optional[str] = None,
+    land_cover_band_index: int = 1,
     zones_path: Optional[str] = None,
     risk_path: Optional[str] = None,
     progress_callback=None,
@@ -1658,6 +1660,23 @@ def apply_allocation_scenario(
         raise ValueError("Allocation class and intervention bands disagree.")
 
     intervention_rows = []
+    transitions = [
+        row for row in interventions if row.get("land_cover_transition_to") is not None
+    ]
+    land_cover_values = None
+    land_cover_nodata = None
+    if transitions:
+        if not land_cover_path:
+            raise ValueError(
+                "Land-cover transitions require a selected land-cover input."
+            )
+        land_cover_ds, land_cover_band = _aligned_band(
+            land_cover_path, land_cover_band_index, arr_ds
+        )
+        land_cover_values = land_cover_band.ReadAsArray().astype(np.int32)
+        land_cover_nodata = land_cover_band.GetNoDataValue()
+        if land_cover_nodata is None:
+            land_cover_nodata = ARR_NODATA
     for code, intervention in enumerate(interventions, start=1):
         effectiveness = _validate_effectiveness(intervention.get("effectiveness"), code)
         intervention_rows.append(
@@ -1704,8 +1723,52 @@ def apply_allocation_scenario(
             progress_callback(
                 20.0 * len(per_intervention) / max(len(intervention_rows), 1)
             )
-
     pixel_areas = _compute_pixel_areas_km2(gt, 0, ysize, xsize, proj)
+    transition_values = None
+    transition_summary = []
+    if transitions:
+        transition_values = land_cover_values.copy()
+        for row in intervention_rows:
+            destination = row.get("land_cover_transition_to")
+            if destination is None:
+                continue
+            try:
+                destination = int(destination)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"Intervention {row['id']!r} has an invalid land-cover "
+                    "transition destination."
+                ) from exc
+            if destination <= 0 or destination == int(land_cover_nodata):
+                raise ValueError(
+                    f"Intervention {row['id']!r} has an invalid land-cover "
+                    "transition destination."
+                )
+            selected = allocated_interventions == row["code"]
+            source_classes = row.get("land_cover_classes") or ()
+            if np.any(selected & (land_cover_values == land_cover_nodata)):
+                raise ValueError(
+                    f"Intervention {row['id']!r} was allocated on nodata in the "
+                    "land-cover input."
+                )
+            if source_classes and np.any(
+                selected & ~np.isin(land_cover_values, source_classes)
+            ):
+                raise ValueError(
+                    f"Intervention {row['id']!r} was allocated outside its "
+                    "source land-cover classes."
+                )
+            transition_values[selected] = destination
+            transition_area = float(np.sum(pixel_areas[selected]))
+            transition_summary.append(
+                {
+                    "intervention_id": row["id"],
+                    "name": row.get("name", row["id"]),
+                    "source_classes": [int(code) for code in source_classes],
+                    "destination_class": destination,
+                    "area_km2": transition_area,
+                }
+            )
     reverse_area = np.where(
         valid & (arr_values == ARR_REVERSE),
         pixel_areas * probabilities[ARR_REVERSE] / 100.0,
@@ -1787,6 +1850,8 @@ def apply_allocation_scenario(
         "by_goal": (optimization_report or {}).get("allocation", {}).get("goals", []),
         "by_land_type": by_land_type,
         "by_jurisdiction": by_jurisdiction,
+        "land_cover_transitions": transition_summary,
+        "land_cover_transition_is_assumed": bool(transitions),
         "scenario_effects_are_observed": False,
         "avoided_losses_are_upper_bound": risk_weighted_avoided is None,
         "net_balance_note": (
@@ -1800,7 +1865,7 @@ def apply_allocation_scenario(
         output_path,
         xsize,
         ysize,
-        3,
+        4 if transition_values is not None else 3,
         gdal.GDT_Int16,
         options=["COMPRESS=LZW", "TILED=YES", "BIGTIFF=IF_SAFER"],
     )
@@ -1821,9 +1886,16 @@ def apply_allocation_scenario(
             + ")"
         )
         band.WriteArray(probabilities[arr_class])
+    if transition_values is not None:
+        transition_band = out_ds.GetRasterBand(4)
+        transition_band.SetNoDataValue(int(land_cover_nodata))
+        transition_band.SetDescription("LDN Planning - Assumed scenario land cover")
+        transition_band.WriteArray(transition_values.astype(np.int16))
     out_ds.FlushCache()
     out_ds = None
     del arr_ds, class_ds, intervention_ds
+    if transitions:
+        del land_cover_ds
     if progress_callback:
         progress_callback(100.0)
     return summary, output_path

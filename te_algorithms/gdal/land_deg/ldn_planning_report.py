@@ -26,6 +26,15 @@ _c_align = Alignment(horizontal="center")
 
 
 def _measure_label(row: Dict[str, Any]) -> str:
+    outcome_id = row.get("outcome_id")
+    if outcome_id:
+        detail = f"Outcome: {outcome_id}"
+        if row.get("unit"):
+            detail += f" ({row['unit']}"
+            if row.get("period"):
+                detail += f", {row['period']}"
+            detail += ")"
+        return detail
     layer_id = row.get("value_layer_id")
     return "Area (km²)" if not layer_id else f"Value: {layer_id}"
 
@@ -585,25 +594,54 @@ def save_ldn_planning_excel(
             [
                 "Goal",
                 "Measure",
+                "Counting",
+                "Applies to",
                 "Direction",
                 "Target",
+                "Denominator",
                 "Achieved",
                 "Shortfall",
+                "Allocated area (km²)",
                 "Satisfied",
             ]
         )
+        goal_scopes = (optimization_summary.get("scope_labels") or {}).get(
+            "goals"
+        ) or {}
         for row in allocation.get("goals", optimization_summary.get("goals_lp", [])):
+            denominator = row.get("denominator_area_km2")
+            if denominator is None:
+                denominator = row.get("denominator_value")
+            applies_to = (
+                goal_scopes.get(row.get("id"), {}).get("applies_to", {}).get("summary")
+                or "Whole area"
+            )
             ws.append(
                 [
                     row.get("name", row.get("id")),
                     _measure_label(row),
+                    row.get("counting"),
+                    applies_to,
                     row.get("direction"),
                     row.get("target"),
+                    denominator,
                     row.get("achieved"),
                     row.get("shortfall"),
+                    row.get("allocated_area_km2"),
                     row.get("satisfied"),
                 ]
             )
+        overlaps = allocation.get("goal_overlaps") or []
+        if overlaps:
+            ws.append([])
+            ws.append(["Shared allocation across goals", "Allocated area (km²)"])
+            for overlap in overlaps:
+                ws.append(
+                    [
+                        " · ".join(overlap.get("goal_ids") or []),
+                        overlap.get("allocated_area_km2"),
+                    ]
+                )
         objectives = allocation.get(
             "objectives", optimization_summary.get("objectives_lp", [])
         )

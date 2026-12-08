@@ -88,6 +88,23 @@ def _write_float_grid(
     del ds
 
 
+def _write_allocation_grid(arrays, path, geotransform, epsg):
+    gdal.UseExceptions()
+    driver = gdal.GetDriverByName("GTiff")
+    ysize, xsize = arrays[0].shape
+    ds = driver.Create(path, xsize, ysize, len(arrays), gdal.GDT_Int32)
+    ds.SetGeoTransform(geotransform)
+    srs = osr.SpatialReference()
+    srs.ImportFromEPSG(epsg)
+    ds.SetProjection(srs.ExportToWkt())
+    for index, arr in enumerate(arrays, start=1):
+        band = ds.GetRasterBand(index)
+        band.SetNoDataValue(-32768)
+        band.WriteArray(arr)
+    ds.FlushCache()
+    del ds
+
+
 def test_hotspots_uses_declared_encoding_for_ambiguous_values(tmp_path):
     status_path = str(tmp_path / "status.tif")
     _write_raster(np.ones((2, 2), dtype=np.int16), status_path)
@@ -458,9 +475,7 @@ class TestBAURate(unittest.TestCase):
                 self.assertAlmostEqual(
                     zones["north"]["degraded_area_reporting_km2"], 2 * baseline_area
                 )
-                self.assertAlmostEqual(
-                    zones["south"]["degraded_area_reporting_km2"], 0
-                )
+                self.assertAlmostEqual(zones["south"]["degraded_area_reporting_km2"], 0)
 
     def test_reporting_band_warped_from_multiband_dataset(self):
         baseline_path = os.path.join(self.tmpdir, "warped_baseline.tif")
@@ -944,6 +959,51 @@ class TestZoneCombination(unittest.TestCase):
         self.assertEqual(zone_ids[0, 1], 0)
         self.assertEqual(zone_ids[0, 0], 1)
         self.assertEqual(len(labels), 1)
+
+
+def test_scenario_raster_includes_assumed_land_cover_transition(tmp_path):
+    geotransform = (0.0, 0.1, 0.0, 5.0, 0.0, -0.1)
+    arr_path = str(tmp_path / "arr.tif")
+    cover_path = str(tmp_path / "cover.tif")
+    allocation_path = str(tmp_path / "allocation.tif")
+    output_path = str(tmp_path / "scenario.tif")
+    arr = np.array([[3, 3]], dtype=np.int16)
+    cover = np.array([[2, 3]], dtype=np.int16)
+    _write_grid(arr, arr_path, geotransform, 4326)
+    _write_grid(cover, cover_path, geotransform, 4326)
+    _write_allocation_grid(
+        [
+            np.array([[3, 0]], dtype=np.int32),
+            np.array([[1, 0]], dtype=np.int32),
+        ],
+        allocation_path,
+        geotransform,
+        4326,
+    )
+
+    summary, output = ldn_planning.apply_allocation_scenario(
+        arr_path,
+        allocation_path,
+        [
+            {
+                "id": "silvopastoral",
+                "name": "Silvopastoral",
+                "arr_classes": [3],
+                "effectiveness": 0.6,
+                "land_cover_classes": [2],
+                "land_cover_transition_to": 1,
+            }
+        ],
+        output_path=output_path,
+        land_cover_path=cover_path,
+        land_cover_band_index=1,
+    )
+
+    scenario = gdal.Open(output)
+    assert scenario.RasterCount == 4
+    assert scenario.GetRasterBand(4).ReadAsArray().tolist() == [[1, 3]]
+    assert summary["land_cover_transition_is_assumed"]
+    assert summary["land_cover_transitions"][0]["area_km2"] > 0
 
 
 if __name__ == "__main__":

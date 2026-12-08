@@ -569,7 +569,7 @@ def _goal_multiplier(
     effectiveness = float(intervention.get("effectiveness", 1.0))
     if counting == "effective_area":
         return effectiveness
-    if counting == "net_bau":
+    if counting in ("net_bau", "net_improvement_vs_bau"):
         if int(group["arr_class"]) == 3:
             return effectiveness
         risk = group.get("risk")
@@ -581,6 +581,44 @@ def _goal_multiplier(
             raise ValueError("Loss-risk assumptions must be between zero and one.")
         return effectiveness * float(risk)
     raise ValueError(f"Unsupported goal counting mode: {counting!r}.")
+
+
+def _outcome_response(
+    intervention: Mapping[str, Any], outcome_id: str
+) -> tuple[float, str]:
+    response = (intervention.get("outcome_responses") or {}).get(outcome_id)
+    if not isinstance(response, Mapping):
+        return 0.0, ""
+    try:
+        value_per_ha = float(response["value_per_ha"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(
+            f"Outcome response {outcome_id!r} on intervention "
+            f"{intervention.get('id')!r} needs a numeric value_per_ha."
+        ) from exc
+    if not math.isfinite(value_per_ha):
+        raise ValueError(
+            f"Outcome response {outcome_id!r} on intervention "
+            f"{intervention.get('id')!r} must be finite."
+        )
+    if value_per_ha < 0:
+        raise ValueError(
+            f"Outcome response {outcome_id!r} on intervention "
+            f"{intervention.get('id')!r} cannot be negative."
+        )
+    unit = str(response.get("unit") or "").strip()
+    if not unit:
+        raise ValueError(
+            f"Outcome response {outcome_id!r} on intervention "
+            f"{intervention.get('id')!r} needs a unit."
+        )
+    period = str(response.get("period") or "").strip()
+    if not period:
+        raise ValueError(
+            f"Outcome response {outcome_id!r} on intervention "
+            f"{intervention.get('id')!r} needs a reporting period."
+        )
+    return value_per_ha, unit
 
 
 def _value_density(group: Mapping[str, Any], layer_id: Optional[str]) -> float:
@@ -731,10 +769,72 @@ def build_model(
         if direction not in ("at_least", "at_most", *OBJECTIVE_DIRECTIONS):
             raise ValueError(f"Unsupported goal direction: {direction!r}.")
         layer_id = goal.get("value_layer_id") or None
+        outcome_id = goal.get("outcome_id") or None
+        if layer_id and outcome_id:
+            raise ValueError(
+                f"Goal {goal['id']!r} cannot use both a value layer and an outcome."
+            )
         unit = goal.get("unit", "km2")
+        if outcome_id is not None:
+            if unit not in ("outcome", "percent_outcome"):
+                raise ValueError(f"Outcome goal {goal['id']!r} needs an outcome unit.")
+            missing_responses = [
+                intervention_id
+                for intervention_id in ids
+                if outcome_id
+                not in (
+                    intervention_by_id[intervention_id].get("outcome_responses") or {}
+                )
+            ]
+            if missing_responses:
+                raise ValueError(
+                    f"Goal {goal['id']!r} has no {outcome_id!r} response for "
+                    f"interventions: {sorted(missing_responses)}."
+                )
+            response_units = {
+                _outcome_response(intervention_by_id[intervention_id], outcome_id)[1]
+                for intervention_id in ids
+            }
+            response_periods = {
+                str(
+                    (
+                        intervention_by_id[intervention_id].get("outcome_responses")
+                        or {}
+                    )[outcome_id].get("period")
+                )
+                for intervention_id in ids
+            }
+            if not response_units:
+                raise ValueError(
+                    f"Goal {goal['id']!r} has no intervention response for "
+                    f"{outcome_id!r}."
+                )
+            if len(response_units) != 1 or len(response_periods) != 1:
+                raise ValueError(
+                    f"Goal {goal['id']!r} combines outcome responses with "
+                    "different units or reporting periods."
+                )
+            if goal.get("counting", "treated_area") != "treated_area":
+                raise ValueError(
+                    "Outcome responses are specified per treated hectare and "
+                    "require treated-area counting."
+                )
+            outcome_unit = next(iter(response_units))
+            outcome_period = next(iter(response_periods))
+        else:
+            outcome_unit = None
+            outcome_period = None
         if layer_id is not None and unit not in ("value", "percent_value"):
             unit = "value"
-        if layer_id is None and unit in ("value", "percent_value"):
+        if (
+            layer_id is None
+            and outcome_id is None
+            and unit
+            in (
+                "value",
+                "percent_value",
+            )
+        ):
             raise ValueError(f"Goal {goal['id']!r} needs a value layer for {unit!r}.")
         matched_group_ids = {
             idx
@@ -743,7 +843,9 @@ def build_model(
             and any(can_treat(group, intervention_id) for intervention_id in ids)
         }
         if not matched_group_ids and (
-            layer_id is not None or direction in OBJECTIVE_DIRECTIONS
+            layer_id is not None
+            or outcome_id is not None
+            or direction in OBJECTIVE_DIRECTIONS
         ):
             raise ValueError(
                 f"Goal {goal.get('name', goal['id'])!r} has no eligible area left "
@@ -762,9 +864,19 @@ def build_model(
                 group, intervention_by_id[variable["intervention_id"]], goal
             )
             multipliers[variable_index] = multiplier
-            coefficients[variable_index] = multiplier * _value_density(group, layer_id)
+            if outcome_id is not None:
+                response_per_ha, _response_unit = _outcome_response(
+                    intervention_by_id[variable["intervention_id"]], outcome_id
+                )
+                density = response_per_ha * 100.0
+            else:
+                density = _value_density(group, layer_id)
+            coefficients[variable_index] = multiplier * density
         measure = {
             "_value_layer_id": layer_id,
+            "_outcome_id": outcome_id,
+            "_outcome_unit": outcome_unit,
+            "_outcome_period": outcome_period,
             "_matched_group_indices": matched_group_ids,
             "_coefficients": coefficients,
             "_multipliers": multipliers,
@@ -788,6 +900,8 @@ def build_model(
         reference_area = sum(
             group_records[idx]["area_km2"] for idx in matched_group_ids
         )
+        denominator_area = None
+        denominator_value = None
         if goal.get("amount") is None:
             raise ValueError(f"Goal {goal['id']!r} needs an amount.")
         amount = float(goal["amount"])
@@ -796,15 +910,46 @@ def build_model(
         elif unit == "km2":
             target = amount
         elif unit == "percent_eligible":
+            denominator_area = reference_area
             target = amount / 100.0 * reference_area
         elif unit == "percent_region":
             scope_id = goal.get("_scope_id")
-            region_area = (
-                (region_areas_km2 or {}).get(scope_id, reference_area)
-                if scope_id is not None
-                else reference_area
+            region_areas = region_areas_km2 or {}
+            denominator_area = float(
+                region_areas.get("national", reference_area)
+                if scope_id is None
+                else region_areas.get(scope_id, reference_area)
             )
-            target = amount / 100.0 * float(region_area)
+            target = amount / 100.0 * denominator_area
+        elif unit == "outcome":
+            target = amount
+        elif unit == "percent_outcome":
+            outcome_capacity = 0.0
+            for idx in matched_group_ids:
+                group = group_records[idx]
+                best = 0.0
+                for intervention_id in ids:
+                    if not can_treat(group, intervention_id):
+                        continue
+                    response_per_ha, _response_unit = _outcome_response(
+                        intervention_by_id[intervention_id], outcome_id
+                    )
+                    candidate = (
+                        _goal_multiplier(
+                            group, intervention_by_id[intervention_id], goal
+                        )
+                        * response_per_ha
+                        * 100.0
+                    )
+                    best = max(best, candidate)
+                outcome_capacity += group["area_km2"] * best
+            denominator_value = outcome_capacity
+            if outcome_capacity <= 0:
+                raise ValueError(
+                    f"Outcome goal {goal['id']!r} has no positive response "
+                    "capacity for its selected interventions."
+                )
+            target = amount / 100.0 * outcome_capacity
         elif unit == "custom":
             ha_per_unit = goal.get("hectares_per_unit")
             if ha_per_unit is None or ha_per_unit < 0:
@@ -813,14 +958,11 @@ def build_model(
         elif unit == "value":
             target = amount
         elif unit == "percent_value":
-            target = (
-                amount
-                / 100.0
-                * sum(
-                    float(group_records[idx]["values"].get(layer_id, 0.0))
-                    for idx in matched_group_ids
-                )
+            denominator_value = sum(
+                float(group_records[idx]["values"].get(layer_id, 0.0))
+                for idx in matched_group_ids
             )
+            target = amount / 100.0 * denominator_value
         else:
             raise ValueError(f"Unsupported goal unit: {unit!r}.")
         capacity = 0.0
@@ -829,19 +971,37 @@ def build_model(
             best = 0.0
             for intervention_id in ids:
                 if can_treat(group, intervention_id):
+                    if outcome_id is not None:
+                        response_per_ha, _response_unit = _outcome_response(
+                            intervention_by_id[intervention_id], outcome_id
+                        )
+                        density = response_per_ha * 100.0
+                    else:
+                        density = _value_density(group, layer_id)
                     best = max(
                         best,
                         _goal_multiplier(
                             group, intervention_by_id[intervention_id], goal
                         )
-                        * _value_density(group, layer_id),
+                        * density,
                     )
             capacity += group["area_km2"] * best
         capacities.append(
             {
                 "goal_id": goal["id"],
-                "measure": "area" if layer_id is None else "value",
+                "measure": (
+                    "outcome"
+                    if outcome_id is not None
+                    else "area"
+                    if layer_id is None
+                    else "value"
+                ),
                 "value_layer_id": layer_id,
+                "outcome_id": outcome_id,
+                "unit": outcome_unit,
+                "period": outcome_period,
+                "denominator_area_km2": denominator_area,
+                "denominator_value": denominator_value,
                 "target": target,
                 "capacity": capacity,
                 "gap": max(0.0, target - capacity) if direction == "at_least" else 0.0,
@@ -849,7 +1009,15 @@ def build_model(
                 or target <= capacity + 1e-9,
             }
         )
-        goal_definitions.append({**goal, **measure, "_target": target})
+        goal_definitions.append(
+            {
+                **goal,
+                **measure,
+                "_target": target,
+                "_denominator_area_km2": denominator_area,
+                "_denominator_value": denominator_value,
+            }
+        )
 
     if objective == "max_benefit" and not objective_goals:
         raise ValueError(
@@ -1136,6 +1304,9 @@ def solve_model(
             "name": goal.get("name", goal["id"]),
             "direction": goal.get("direction"),
             "value_layer_id": goal["_value_layer_id"],
+            "outcome_id": goal.get("_outcome_id"),
+            "unit": goal.get("_outcome_unit"),
+            "period": goal.get("_outcome_period"),
             "weight": goal["_weight"],
             "best": None,
             "scale": None,
@@ -1295,8 +1466,20 @@ def solve_model(
             {
                 "id": goal["id"],
                 "name": goal.get("name", goal["id"]),
-                "measure": "area" if goal["_value_layer_id"] is None else "value",
+                "measure": (
+                    "outcome"
+                    if goal.get("_outcome_id")
+                    else "area"
+                    if goal["_value_layer_id"] is None
+                    else "value"
+                ),
                 "value_layer_id": goal["_value_layer_id"],
+                "outcome_id": goal.get("_outcome_id"),
+                "unit": goal.get("_outcome_unit"),
+                "period": goal.get("_outcome_period"),
+                "denominator_area_km2": goal.get("_denominator_area_km2"),
+                "denominator_value": goal.get("_denominator_value"),
+                "counting": goal.get("counting", "treated_area"),
                 "target": target,
                 "achieved": float(achieved),
                 "shortfall": max(slack, max(0.0, target - achieved))
@@ -1926,9 +2109,7 @@ def improve_compactness(
         "mode": mode,
         "adjacency": adjacency_mode,
         "outer_edge_factor": float(outer_edge_factor),
-        "maximum_slack_percent": (
-            float(slack_percent) if mode == "slack" else 0.0
-        ),
+        "maximum_slack_percent": (float(slack_percent) if mode == "slack" else 0.0),
         "time_limit_seconds": time_limit,
         "mip_rel_gap_target": float(mip_rel_gap),
     }
@@ -1994,8 +2175,7 @@ def improve_compactness(
         else [
             v
             for v in range(x_count)
-            if v in set(support)
-            or float(model.cost[v]) <= max_support_cost + 1e-12
+            if v in set(support) or float(model.cost[v]) <= max_support_cost + 1e-12
         ]
     )
     pairs = candidate_pairs(extended)
@@ -2555,7 +2735,8 @@ def build_allocation_arrays(
         for goal in (*model.goal_records, *model.objective_goals)
     }
     goal_coefficients = {
-        goal["id"]: pairs_of(goal, "_coefficients") for goal in model.goal_records
+        goal["id"]: pairs_of(goal, "_coefficients")
+        for goal in (*model.goal_records, *model.objective_goals)
     }
 
     # Pixels counted by an at-most goal are never rounded up past the demand,
@@ -2665,6 +2846,12 @@ def build_allocation_arrays(
         )
 
     def goal_achieved(goal: Mapping[str, Any]) -> float:
+        if goal.get("_outcome_id"):
+            return sum(
+                area * coefficient
+                for pair, coefficient in goal_coefficients[goal["id"]].items()
+                if (area := measured[pair][None]) > 0
+            )
         layer_id = goal["_value_layer_id"]
         return sum(
             multiplier * measured[pair][layer_id] if pair in measured else 0.0
@@ -2765,8 +2952,20 @@ def build_allocation_arrays(
             {
                 "id": goal["id"],
                 "name": goal.get("name", goal["id"]),
-                "measure": "area" if goal["_value_layer_id"] is None else "value",
+                "measure": (
+                    "outcome"
+                    if goal.get("_outcome_id")
+                    else "area"
+                    if goal["_value_layer_id"] is None
+                    else "value"
+                ),
                 "value_layer_id": goal["_value_layer_id"],
+                "outcome_id": goal.get("_outcome_id"),
+                "unit": goal.get("_outcome_unit"),
+                "period": goal.get("_outcome_period"),
+                "denominator_area_km2": goal.get("_denominator_area_km2"),
+                "denominator_value": goal.get("_denominator_value"),
+                "counting": goal.get("counting", "treated_area"),
                 "direction": direction,
                 "target": target,
                 "achieved": achieved,
@@ -2776,6 +2975,37 @@ def build_allocation_arrays(
                 "satisfied": satisfied,
             }
         )
+
+    all_goal_records = (*model.goal_records, *model.objective_goals)
+    contributing_pairs = {
+        goal["id"]: set(goal_coefficients[goal["id"]]) for goal in all_goal_records
+    }
+    allocated_pair_area = defaultdict(float)
+    for (stratum_id, intervention_id), area in actual_by_variable.items():
+        group_index = group_of_stratum.get(stratum_id)
+        if group_index is not None:
+            allocated_pair_area[(group_index, intervention_id)] += area
+    goal_allocated_areas = {
+        goal_id: float(sum(allocated_pair_area.get(pair, 0.0) for pair in pairs))
+        for goal_id, pairs in contributing_pairs.items()
+    }
+    goal_overlaps = []
+    goal_ids = list(contributing_pairs)
+    for index, first_id in enumerate(goal_ids):
+        for second_id in goal_ids[index + 1 :]:
+            shared_pairs = contributing_pairs[first_id] & contributing_pairs[second_id]
+            overlap_area = sum(
+                allocated_pair_area.get(pair, 0.0) for pair in shared_pairs
+            )
+            if overlap_area > 0:
+                goal_overlaps.append(
+                    {
+                        "goal_ids": [first_id, second_id],
+                        "allocated_area_km2": float(overlap_area),
+                    }
+                )
+    for row in goal_results:
+        row["allocated_area_km2"] = goal_allocated_areas[row["id"]]
     lp_objectives = {row["id"]: row for row in result.objectives}
     objective_results = []
     for goal in model.objective_goals:
@@ -2787,9 +3017,13 @@ def build_allocation_arrays(
                 "name": goal.get("name", goal["id"]),
                 "direction": goal.get("direction"),
                 "value_layer_id": goal["_value_layer_id"],
+                "outcome_id": goal.get("_outcome_id"),
+                "unit": goal.get("_outcome_unit"),
+                "period": goal.get("_outcome_period"),
                 "weight": goal["_weight"],
                 "value": value,
                 "best": best,
+                "allocated_area_km2": goal_allocated_areas[goal["id"]],
                 "share_of_best": value / best
                 if best is not None and abs(best) > 1e-12
                 else None,
@@ -2805,6 +3039,7 @@ def build_allocation_arrays(
         "lp_goals": result.goals,
         "lp_objectives": result.objectives,
         "goals": goal_results,
+        "goal_overlaps": goal_overlaps,
         "objectives": objective_results,
         "whole_pixel_feasible": all(row["satisfied"] for row in goal_results),
         "intervention_codes": intervention_codes,
@@ -3139,9 +3374,7 @@ def optimize_allocation(
             result,
             scoped_interventions,
             mode=compactness,
-            slack_percent=float(
-                setting_values.get("compactness_slack_percent", 5.0)
-            ),
+            slack_percent=float(setting_values.get("compactness_slack_percent", 5.0)),
             adjacency_mode=adjacency_mode,
             outer_edge_factor=float(
                 setting_values.get("compactness_outer_edge_factor", 1.0)
