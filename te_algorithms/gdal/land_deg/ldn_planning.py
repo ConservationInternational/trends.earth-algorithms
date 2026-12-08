@@ -1247,9 +1247,7 @@ def compute_bau_rate(
         nd = band.GetNoDataValue()
         if nd is None:
             nd = float(config.NODATA_VALUE)
-        status_type = _detect_status_type(
-            ds, 1 if reference_ds is not None else band_idx, declared_type
-        )
+        status_type = _detect_status_type(ds, band.GetBand(), declared_type)
         degraded_set = (
             _STATUS_7CLASS_DEGRADED
             if status_type == "7class"
@@ -1327,7 +1325,7 @@ def compute_bau_rate(
         rp_ds, rp_band = _aligned_band(
             status_reporting_path, status_reporting_band_index, baseline_ds
         )
-        rp_type = _detect_status_type(rp_ds, 1, status_reporting_type)
+        rp_type = _detect_status_type(rp_ds, rp_band.GetBand(), status_reporting_type)
         del rp_ds, rp_band
         deg_rep, _ = _count_degraded(
             status_reporting_path,
@@ -1485,7 +1483,7 @@ def _compute_bau_zones(
         rp_nd = rp_band.GetNoDataValue()
         if rp_nd is None:
             rp_nd = float(config.NODATA_VALUE)
-        rp_type = _detect_status_type(rp_ds, 1, status_reporting_type)
+        rp_type = _detect_status_type(rp_ds, rp_band.GetBand(), status_reporting_type)
         rp_deg_set = (
             _STATUS_7CLASS_DEGRADED if rp_type == "7class" else _STATUS_3CLASS_DEGRADED
         )

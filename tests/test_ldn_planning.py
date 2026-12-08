@@ -421,6 +421,47 @@ class TestBAURate(unittest.TestCase):
         self._assert_trajectory(summary, deg_rp, (2001, 2019), 2030)
         self.assertGreater(summary["shortfall_km2"], 0)
 
+    def test_reporting_band_in_same_multiband_dataset(self):
+        baseline_path = os.path.join(self.tmpdir, "multiband_baseline.tif")
+        reporting_path = os.path.join(self.tmpdir, "multiband_reporting.tif")
+        zones_path = os.path.join(self.tmpdir, "multiband_zones.tif")
+        stack_path = os.path.join(self.tmpdir, "multiband_status.vrt")
+        _write_raster(np.array([[-1, 0], [1, 0]], dtype=np.int16), baseline_path)
+        _write_raster(np.array([[1, 2], [4, 6]], dtype=np.int16), reporting_path)
+        _write_raster(np.array([[1, 1], [2, 2]], dtype=np.int16), zones_path)
+        vrt = gdal.BuildVRT(stack_path, [baseline_path, reporting_path], separate=True)
+        self.assertIsNotNone(vrt)
+        del vrt
+
+        for reporting_type in ("auto", "7class"):
+            with self.subTest(reporting_type=reporting_type):
+                summary = ldn_planning.compute_bau_rate(
+                    stack_path,
+                    1,
+                    stack_path,
+                    2,
+                    year_initial=2001,
+                    year_final=2019,
+                    target_year=2030,
+                    status_baseline_type="3class",
+                    status_reporting_type=reporting_type,
+                    zones_raster_path=zones_path,
+                    zones_raster_labels={1: "north", 2: "south"},
+                )
+                self.assertEqual(summary["status_reporting_type"], "7class")
+                baseline_area = summary["degraded_area_baseline_km2"]
+                self.assertGreater(baseline_area, 0)
+                self.assertAlmostEqual(
+                    summary["degraded_area_reporting_km2"], 2 * baseline_area
+                )
+                zones = {zone["zone_name"]: zone for zone in summary["jurisdictions"]}
+                self.assertAlmostEqual(
+                    zones["north"]["degraded_area_reporting_km2"], 2 * baseline_area
+                )
+                self.assertAlmostEqual(
+                    zones["south"]["degraded_area_reporting_km2"], 0
+                )
+
     def test_baseline_band_supplies_rate_without_reporting(self):
         arr = np.array([[-1, 0], [0, -1]], dtype=np.int16)
         p = os.path.join(self.tmpdir, "bau_norepobj.tif")
