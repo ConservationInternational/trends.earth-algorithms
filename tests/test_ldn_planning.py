@@ -462,6 +462,35 @@ class TestBAURate(unittest.TestCase):
                     zones["south"]["degraded_area_reporting_km2"], 0
                 )
 
+    def test_reporting_band_warped_from_multiband_dataset(self):
+        baseline_path = os.path.join(self.tmpdir, "warped_baseline.tif")
+        unused_path = os.path.join(self.tmpdir, "warped_unused.tif")
+        reporting_path = os.path.join(self.tmpdir, "warped_reporting.tif")
+        stack_path = os.path.join(self.tmpdir, "warped_status.vrt")
+        baseline = np.array([[-1, 0], [1, 0]], dtype=np.int16)
+        reporting = np.array([[1, 2], [4, 6]], dtype=np.int16)
+        _write_raster(baseline, baseline_path)
+        for path, values in ((unused_path, baseline), (reporting_path, reporting)):
+            fine_grid = np.repeat(np.repeat(values, 2, axis=0), 2, axis=1)
+            _write_grid(fine_grid, path, (0, 0.05, 0, 5, 0, -0.05), 4326)
+        vrt = gdal.BuildVRT(stack_path, [unused_path, reporting_path], separate=True)
+        self.assertIsNotNone(vrt)
+        del vrt
+
+        summary = ldn_planning.compute_bau_rate(
+            baseline_path,
+            1,
+            stack_path,
+            2,
+            status_baseline_type="3class",
+            status_reporting_type="7class",
+        )
+        self.assertEqual(summary["status_reporting_type"], "7class")
+        self.assertAlmostEqual(
+            summary["degraded_area_reporting_km2"],
+            2 * summary["degraded_area_baseline_km2"],
+        )
+
     def test_baseline_band_supplies_rate_without_reporting(self):
         arr = np.array([[-1, 0], [0, -1]], dtype=np.int16)
         p = os.path.join(self.tmpdir, "bau_norepobj.tif")
