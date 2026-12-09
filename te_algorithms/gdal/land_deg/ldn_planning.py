@@ -52,6 +52,8 @@ ARR_REDUCE: int = 2  # At-risk land to manage with SLM
 ARR_REVERSE: int = 3  # Already-degraded land to restore/rehabilitate
 ARR_CLASSES = (ARR_AVOID, ARR_REDUCE, ARR_REVERSE)
 ARR_NODATA: int = int(config.NODATA_VALUE)  # -32768
+# Scenario probability value for valid pixels in a different ARR class.
+SCENARIO_NOT_ELIGIBLE: int = -1
 ARR_REASON_UNKNOWN_STATUS: int = 0
 ARR_REASON_DEGRADED: int = 1
 ARR_REASON_LPD_STRESSED: int = 2
@@ -1697,6 +1699,7 @@ def apply_allocation_scenario(
     probabilities = {}
     for arr_class in ARR_CLASSES:
         band = np.full((ysize, xsize), ARR_NODATA, dtype=np.int16)
+        band[valid] = SCENARIO_NOT_ELIGIBLE
         band[valid & (arr_values == arr_class)] = 0
         probabilities[arr_class] = band
     per_intervention = []
@@ -1879,9 +1882,9 @@ def apply_allocation_scenario(
         band.SetDescription(
             "LDN Planning - Scenario P("
             + {
-                ARR_AVOID: "avoidance",
-                ARR_REDUCE: "reduction",
-                ARR_REVERSE: "restoration",
+                ARR_AVOID: "avoid",
+                ARR_REDUCE: "reduce",
+                ARR_REVERSE: "reverse",
             }[arr_class]
             + ")"
         )

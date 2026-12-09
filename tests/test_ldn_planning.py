@@ -1006,5 +1006,39 @@ def test_scenario_raster_includes_assumed_land_cover_transition(tmp_path):
     assert summary["land_cover_transitions"][0]["area_km2"] > 0
 
 
+def test_scenario_raster_separates_not_eligible_from_nodata(tmp_path):
+    geotransform = (0.0, 0.1, 0.0, 5.0, 0.0, -0.1)
+    arr_path = str(tmp_path / "arr.tif")
+    allocation_path = str(tmp_path / "allocation.tif")
+    _write_grid(
+        np.array([[3, 3, 1, -32768]], dtype=np.int16), arr_path, geotransform, 4326
+    )
+    _write_allocation_grid(
+        [
+            np.array([[3, 0, 0, 0]], dtype=np.int32),
+            np.array([[1, 0, 0, 0]], dtype=np.int32),
+        ],
+        allocation_path,
+        geotransform,
+        4326,
+    )
+
+    _, output = ldn_planning.apply_allocation_scenario(
+        arr_path,
+        allocation_path,
+        [{"id": "reverse", "arr_classes": [3], "effectiveness": 0.6}],
+        output_path=str(tmp_path / "scenario.tif"),
+    )
+
+    scenario = gdal.Open(output)
+    reverse, reduce, avoid = (
+        scenario.GetRasterBand(index).ReadAsArray().tolist() for index in (1, 2, 3)
+    )
+    assert reverse == [[60, 0, -1, -32768]]
+    assert reduce == [[-1, -1, -1, -32768]]
+    assert avoid == [[-1, -1, 0, -32768]]
+    assert scenario.GetRasterBand(1).GetNoDataValue() == -32768
+
+
 if __name__ == "__main__":
     unittest.main()

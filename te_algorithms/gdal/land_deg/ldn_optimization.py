@@ -259,15 +259,16 @@ def build_planning_units(
     region_masks: Optional[Mapping[str, np.ndarray]] = None,
     goal_regions: Optional[Sequence[Mapping[str, Any]]] = None,
     risk_values: Optional[np.ndarray] = None,
-    cost_multipliers: Optional[np.ndarray] = None,
+    intervention_costs: Optional[Mapping[str, np.ndarray]] = None,
     target_cells: int = 500_000,
     cell_size_km: Optional[float] = None,
     arr_nodata: int = -32768,
     land_type_nodata: Optional[int] = None,
     exclusion_mask: Optional[np.ndarray] = None,
     value_layer_bins: Optional[Mapping[str, int]] = None,
-    cost_risk_bins: int = DEFAULT_VALUE_BINS,
+    risk_bins: int = DEFAULT_VALUE_BINS,
     max_strata: int = DEFAULT_MAX_STRATA,
+    intervention_cost_bins: Optional[Mapping[str, int]] = None,
 ) -> PlanningUnits:
     """Derive aligned grid units and class/land-type/value strata.
 
@@ -283,22 +284,49 @@ def build_planning_units(
     codes are part of the stratum key; strata keep the exact value total
     (density x hectares) of their pixels. ``value_layer_bins`` sets each layer's
     bin count independently (default 32); adding layers never reduces it.
-    ``cost_risk_bins`` independently controls cost and risk raster binning.
+    ``risk_bins`` controls risk raster binning.
+
+    ``intervention_costs`` maps intervention IDs to per-pixel cost multipliers
+    (NaN for nodata). They do not split strata by value: each stratum keeps the
+    area-weighted mean multiplier per intervention, and that mean is binned
+    into ``intervention_cost_bins`` quantile classes (default 32) that the
+    optimizer uses to group strata. Strata are split only by whether each
+    intervention has a cost; an intervention cannot treat pixels without one.
     If the actual number of strata exceeds ``max_strata``, construction stops
     before summaries and model construction, without coarsening any layer.
     """
     value_layers = dict(value_layers or {})
     value_layer_bins = dict(value_layer_bins or {})
+    intervention_costs = dict(intervention_costs or {})
+    intervention_cost_bins = dict(intervention_cost_bins or {})
     unknown_layers = set(value_layer_bins) - set(value_layers)
     if unknown_layers:
         raise ValueError(
             f"Class counts reference unknown value layers: {sorted(unknown_layers)}"
         )
+    unknown_costs = set(intervention_cost_bins) - set(intervention_costs)
+    if unknown_costs:
+        raise ValueError(
+            "Cost class counts reference interventions without a cost raster: "
+            f"{sorted(unknown_costs)}"
+        )
+    if len(intervention_costs) > 62:
+        raise ValueError("At most 62 interventions can have a cost raster.")
     layer_bins = {
         layer_id: value_layer_bins.get(layer_id, DEFAULT_VALUE_BINS)
         for layer_id in value_layers
     }
-    for name, count in [*layer_bins.items(), ("Cost/risk", cost_risk_bins)]:
+    cost_bins = {
+        intervention_id: intervention_cost_bins.get(
+            intervention_id, DEFAULT_VALUE_BINS
+        )
+        for intervention_id in intervention_costs
+    }
+    for name, count in [
+        *layer_bins.items(),
+        *cost_bins.items(),
+        ("Risk", risk_bins),
+    ]:
         if (
             isinstance(count, bool)
             or not isinstance(count, (int, np.integer))
@@ -318,9 +346,9 @@ def build_planning_units(
         pixel_areas_km2,
         land_types,
         risk_values,
-        cost_multipliers,
         exclusion_mask,
         *value_layers.values(),
+        *intervention_costs.values(),
     )
     if arr.shape != shape or pixel_areas_km2.shape != shape:
         raise ValueError("ARR values and pixel areas must be two-dimensional.")
@@ -328,10 +356,12 @@ def build_planning_units(
         np.isfinite(risk_values) & ((risk_values < 0) | (risk_values > 1))
     ):
         raise ValueError("Risk values must be between zero and one.")
-    if cost_multipliers is not None and np.any(
-        np.isfinite(cost_multipliers) & (cost_multipliers < 0)
-    ):
-        raise ValueError("Cost raster values must be non-negative.")
+    for intervention_id, costs in intervention_costs.items():
+        if np.any(np.isfinite(costs) & (costs < 0)):
+            raise ValueError(
+                f"Cost raster values for intervention {intervention_id!r} must be "
+                "non-negative."
+            )
     if target_cells < 1:
         raise ValueError("target_cells must be at least one.")
     if np.any(~np.isfinite(pixel_areas_km2)) or np.any(pixel_areas_km2 < 0):
@@ -421,8 +451,6 @@ def build_planning_units(
         value_nodata_area_km2=value_nodata_area,
         value_bins=layer_bins,
     )
-    if cost_multipliers is not None:
-        eligible &= np.isfinite(cost_multipliers)
     if not np.any(eligible):
         return empty
 
@@ -431,11 +459,14 @@ def build_planning_units(
     if risk_values is None:
         risk_codes = np.zeros(shape, dtype=np.int64)
     else:
-        risk_codes, _ = quantize(risk_values, eligible, cost_risk_bins)
-    if cost_multipliers is None:
-        cost_codes = np.zeros(shape, dtype=np.int64)
-    else:
-        cost_codes, _ = quantize(cost_multipliers, eligible, cost_risk_bins)
+        risk_codes, _ = quantize(risk_values, eligible, risk_bins)
+    cost_ids = list(intervention_costs)
+    # Bit i is set where intervention cost_ids[i] has no cost.
+    cost_missing = np.zeros(shape, dtype=np.int64)
+    for index, intervention_id in enumerate(cost_ids):
+        cost_missing[~np.isfinite(intervention_costs[intervention_id])] |= np.int64(
+            1 << index
+        )
     value_codes = [
         quantize(layer, eligible, layer_bins[layer_id])[0]
         for layer_id, layer in value_layers.items()
@@ -447,7 +478,7 @@ def build_planning_units(
             land[eligible].astype(np.int64),
             region_signature[eligible].astype(np.int64),
             risk_codes[eligible],
-            cost_codes[eligible],
+            cost_missing[eligible],
             *(codes[eligible] for codes in value_codes),
         ),
         axis=1,
