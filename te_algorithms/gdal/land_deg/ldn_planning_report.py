@@ -114,7 +114,7 @@ def _write_arr_sheet(sheet, arr_summary: Dict[str, Any]) -> None:
 
     note_row = 5 + len(rows) + 1
     note = (
-        "Note: Only Reverse (restoration) actions generate counterbalancing gains. "
+        "Note: Only Reverse actions generate counterbalancing gains. "
         "Avoid and Reduce prevent losses but do not generate gains "
         "(Cowie et al. 2018; GPG Addendum 2025)."
     )
