@@ -488,7 +488,7 @@ def build_planning_units(
         raise ValueError(
             f"The plan contains {len(keys):,} planning strata, exceeding the "
             f"maximum of {max_strata:,}. Reduce value-layer class counts, "
-            "reduce cost/risk classes, use a coarser planning grid, or explicitly "
+            "reduce risk classes, use a coarser planning grid, or explicitly "
             "raise Maximum planning strata if sufficient memory is available. "
             "No class counts were reduced automatically."
         )
@@ -504,7 +504,18 @@ def build_planning_units(
         return np.divide(totals, areas, out=np.zeros_like(totals), where=areas > 0)
 
     risk_means = area_mean(risk_values) if risk_values is not None else None
-    cost_means = area_mean(cost_multipliers) if cost_multipliers is not None else None
+    cost_means = {
+        intervention_id: area_mean(costs)
+        for intervention_id, costs in intervention_costs.items()
+    }
+    # Stratum-level cost classes group strata for the optimizer without
+    # splitting them; strata lacking an intervention's cost get code -1.
+    cost_class_codes = {}
+    for index, intervention_id in enumerate(cost_ids):
+        available = (keys[:, 5] & (1 << index)) == 0
+        cost_class_codes[intervention_id] = quantize(
+            cost_means[intervention_id], available, cost_bins[intervention_id]
+        )[0]
     # Value totals: density per ha x 100 ha per km2 x km2.
     value_totals = {
         layer_id: np.bincount(
@@ -526,9 +537,14 @@ def build_planning_units(
     }
     strata = []
     for idx, key in enumerate(keys):
-        unit_id, arr_class, land_type, signature, risk_code, cost_code = map(
+        unit_id, arr_class, land_type, signature, risk_code, missing = map(
             int, key[:6]
         )
+        has_cost = [
+            intervention_id
+            for index, intervention_id in enumerate(cost_ids)
+            if not missing & (1 << index)
+        ]
         strata.append(
             {
                 "stratum_id": idx,
@@ -543,10 +559,19 @@ def build_planning_units(
                     else None
                 ),
                 "risk_code": risk_code,
-                "cost_multiplier": (
-                    float(cost_means[idx]) if cost_means is not None else 1.0
+                "intervention_costs": {
+                    intervention_id: float(cost_means[intervention_id][idx])
+                    for intervention_id in has_cost
+                },
+                "cost_codes": {
+                    intervention_id: int(cost_class_codes[intervention_id][idx])
+                    for intervention_id in has_cost
+                },
+                "cost_unavailable": tuple(
+                    intervention_id
+                    for intervention_id in cost_ids
+                    if intervention_id not in has_cost
                 ),
-                "cost_code": cost_code,
                 "value_codes": tuple(int(code) for code in key[6:]),
                 "values": {
                     layer_id: float(totals[idx])
@@ -583,6 +608,8 @@ def _eligible_for_intervention_group(
 ) -> bool:
     scope_id = intervention.get("_scope_id")
     if scope_id is not None and scope_id not in group["region_ids"]:
+        return False
+    if intervention["id"] in group.get("cost_unavailable", ()):
         return False
     land_types = intervention.get("land_types")
     return not land_types or int(group["land_type"]) in set(map(int, land_types))
@@ -663,19 +690,15 @@ def _value_density(group: Mapping[str, Any], layer_id: Optional[str]) -> float:
     return float(values[layer_id]) / area if area > 0 else 0.0
 
 
-def _group_key(group: Mapping[str, Any], override_cost: Optional[float]) -> tuple:
+def _group_key(group: Mapping[str, Any]) -> tuple:
     risk = group.get("risk")
-    cost = (
-        float(override_cost)
-        if override_cost is not None
-        else float(group.get("cost_multiplier", 1.0))
-    )
     return (
         tuple(group.get("region_ids", ())),
         int(group["arr_class"]),
         int(group["land_type"]),
         group.get("risk_code", None if risk is None else float(risk)),
-        group.get("cost_code", cost) if override_cost is None else cost,
+        tuple(sorted((group.get("cost_codes") or {}).items())),
+        tuple(sorted(group.get("cost_unavailable", ()))),
         tuple(group.get("value_codes", ())),
     )
 
@@ -687,17 +710,19 @@ def build_model(
     objective: str = "min_cost",
     budget: Optional[float] = None,
     region_areas_km2: Optional[Mapping[str, float]] = None,
-    cost_multipliers: Optional[Mapping[int, float]] = None,
     combination: str = "weighted",
     tolerance: float = DEFAULT_OBJECTIVE_TOLERANCE,
 ) -> OptimizationModel:
     """Build an aggregated sparse LP from planning-unit strata.
 
-    Strata with the same scope membership, class, land type and risk, cost and
-    value bins are merged; risk, cost and value densities become area-weighted
-    means, so totals over whole groups are exact. ``at_least``/``at_most`` goals
-    become constraint rows; ``maximize``/``minimize`` goals become objective
-    vectors used by :func:`solve_model`.
+    Strata with the same scope membership, class, land type, risk bin,
+    per-intervention cost classes and value bins are merged; risk, cost and
+    value densities become area-weighted means, so totals over whole groups
+    are exact. A variable's cost per km² is the intervention's relative cost
+    times the group's mean cost multiplier for that intervention (1 without a
+    cost raster). ``at_least``/``at_most`` goals become constraint rows;
+    ``maximize``/``minimize`` goals become objective vectors used by
+    :func:`solve_model`.
     """
     from scipy.sparse import coo_matrix
 
@@ -726,18 +751,14 @@ def build_model(
         area = float(group.get("area_km2", 0))
         if area <= 0:
             continue
-        override = (cost_multipliers or {}).get(source_index)
-        key = _group_key(group, override)
-        cost = float(
-            override if override is not None else group.get("cost_multiplier", 1.0)
-        )
+        key = _group_key(group)
         if key not in grouped:
             grouped[key] = {
                 **group,
                 "area_km2": 0.0,
                 "source_stratum_ids": [],
                 "_risk_area": 0.0,
-                "_cost_area": 0.0,
+                "_cost_area": defaultdict(float),
                 "values": {},
             }
         record = grouped[key]
@@ -745,7 +766,8 @@ def build_model(
         record["source_stratum_ids"].append(group.get("stratum_id", source_index))
         if group.get("risk") is not None:
             record["_risk_area"] += float(group["risk"]) * area
-        record["_cost_area"] += cost * area
+        for intervention_id, cost in (group.get("intervention_costs") or {}).items():
+            record["_cost_area"][intervention_id] += float(cost) * area
         for layer_id, total in (group.get("values") or {}).items():
             record["values"][layer_id] = record["values"].get(layer_id, 0.0) + float(
                 total
@@ -757,7 +779,10 @@ def build_model(
             record["risk"] = record.pop("_risk_area") / area
         else:
             record.pop("_risk_area")
-        record["cost_multiplier"] = record.pop("_cost_area") / area
+        record["intervention_costs"] = {
+            intervention_id: total / area
+            for intervention_id, total in record.pop("_cost_area").items()
+        }
 
     variables: list[dict[str, Any]] = []
     for group_index, group in enumerate(group_records):
@@ -772,7 +797,9 @@ def build_model(
                     "group_index": group_index,
                     "intervention_id": intervention["id"],
                     "cost": float(intervention.get("relative_cost_per_km2", 1.0))
-                    * group["cost_multiplier"],
+                    * float(
+                        group["intervention_costs"].get(intervention["id"], 1.0)
+                    ),
                 }
             )
     if not variables:
@@ -2782,7 +2809,11 @@ def build_allocation_arrays(
     def unit_cost(stratum_id: int, intervention_id: str) -> float:
         return float(
             intervention_by_id[intervention_id].get("relative_cost_per_km2", 1)
-        ) * float(stratum_by_id[stratum_id].get("cost_multiplier", 1.0))
+        ) * float(
+            (stratum_by_id[stratum_id].get("intervention_costs") or {}).get(
+                intervention_id, 1.0
+            )
+        )
 
     def unused_positions(stratum_id: int) -> np.ndarray:
         order, starts, _, _ = pixel_index
@@ -3160,7 +3191,7 @@ def optimize_allocation(
     region_masks: Optional[Mapping[str, np.ndarray]] = None,
     goal_regions: Optional[Sequence[Mapping[str, Any]]] = None,
     risk_values: Optional[np.ndarray] = None,
-    cost_multipliers: Optional[np.ndarray] = None,
+    intervention_costs: Optional[Mapping[str, np.ndarray]] = None,
     settings: Optional[Any] = None,
     arr_nodata: int = -32768,
     land_type_nodata: Optional[int] = None,
@@ -3175,6 +3206,9 @@ def optimize_allocation(
     nodata). Only layers referenced by a goal are used; pixels lacking a value in
     any of them are ineligible. ``value_layer_bins`` sets independent bin counts
     for those layers. ``exclusion_mask`` marks plan-level exclusions.
+    ``intervention_costs`` maps intervention IDs to per-pixel cost multipliers
+    (NaN for nodata); each intervention's ``cost_classes`` (default 32) sets
+    how finely the optimizer distinguishes its costs.
     """
     run_started = time.monotonic()
     setting_values = _as_mapping(settings) if settings is not None else {}
@@ -3270,6 +3304,19 @@ def optimize_allocation(
             scope_goal_regions.append(dict(request))
     if killed_callback and killed_callback():
         raise RuntimeError("Optimization cancelled before planning-unit construction.")
+    intervention_costs = {
+        intervention_id: np.asarray(costs, dtype=np.float64)
+        for intervention_id, costs in (intervention_costs or {}).items()
+    }
+    intervention_ids = {row["id"] for row in scoped_interventions}
+    unknown_costs = set(intervention_costs) - intervention_ids
+    if unknown_costs:
+        raise ValueError(
+            f"Cost rasters reference unknown interventions: {sorted(unknown_costs)}"
+        )
+    risk_bins = setting_values.get(
+        "risk_bins", setting_values.get("cost_risk_bins", DEFAULT_VALUE_BINS)
+    )
     planning_units = build_planning_units(
         arr=arr,
         pixel_areas_km2=pixel_areas_km2,
@@ -3278,7 +3325,7 @@ def optimize_allocation(
         region_masks=planning_region_masks,
         goal_regions=scope_goal_regions,
         risk_values=risk_values,
-        cost_multipliers=cost_multipliers,
+        intervention_costs=intervention_costs,
         target_cells=int(setting_values.get("planning_unit_target_cells", 500_000)),
         cell_size_km=setting_values.get("planning_unit_size_km"),
         arr_nodata=arr_nodata,
@@ -3289,8 +3336,13 @@ def optimize_allocation(
             for layer_id, count in (value_layer_bins or {}).items()
             if layer_id in used_value_layers
         },
-        cost_risk_bins=setting_values.get("cost_risk_bins", DEFAULT_VALUE_BINS),
+        risk_bins=risk_bins,
         max_strata=setting_values.get("max_strata", DEFAULT_MAX_STRATA),
+        intervention_cost_bins={
+            row["id"]: row.get("cost_classes") or DEFAULT_VALUE_BINS
+            for row in scoped_interventions
+            if row["id"] in intervention_costs
+        },
     )
     if progress_callback:
         progress_callback(20.0)
@@ -3363,7 +3415,7 @@ def optimize_allocation(
             "objective_combination": model.combination,
             "objective_tolerance": model.tolerance,
             "value_layer_bins": planning_units.value_bins,
-            "cost_risk_bins": setting_values.get("cost_risk_bins", DEFAULT_VALUE_BINS),
+            "risk_bins": risk_bins,
             "max_strata": setting_values.get("max_strata", DEFAULT_MAX_STRATA),
             "budget": model.budget,
         },

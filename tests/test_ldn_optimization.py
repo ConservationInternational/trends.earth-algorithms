@@ -350,7 +350,7 @@ def test_strata_guard_counts_actual_combinations_without_coarsening():
         {"value_layer_bins": {"soc": 4.5}},
         {"value_layer_bins": {"soc": True}},
         {"value_layer_bins": {"unknown": 16}},
-        {"cost_risk_bins": 1},
+        {"risk_bins": 1},
         {"max_strata": 0},
     ],
 )
@@ -362,7 +362,7 @@ def test_invalid_resolution_settings_are_rejected(kwargs):
         )
 
 
-def test_cost_risk_bins_are_independent_of_value_layer_bins():
+def test_risk_bins_are_independent_of_value_layer_bins():
     values = np.arange(64, dtype=np.float64).reshape(8, 8)
     arr = np.full(values.shape, 3, dtype=np.int16)
     units = build_planning_units(
@@ -371,13 +371,62 @@ def test_cost_risk_bins_are_independent_of_value_layer_bins():
         value_layers={"soc": values},
         value_layer_bins={"soc": 16},
         risk_values=values / 64.0,
-        cost_multipliers=values + 1,
-        cost_risk_bins=8,
+        risk_bins=8,
         target_cells=1,
     )
     assert len({row["value_codes"][0] for row in units.strata}) == 16
-    assert len({row["cost_code"] for row in units.strata}) == 8
     assert len({row["risk_code"] for row in units.strata}) == 8
+
+
+def test_intervention_cost_raster_groups_strata_by_cost_without_splitting_them():
+    # Four 2x2 units: the left two average 1.5, the right two cost 3.
+    arr = np.full((4, 4), 3, dtype=np.int16)
+    areas = np.ones(arr.shape, dtype=np.float64)
+    costs = np.full(arr.shape, 3.0)
+    costs[:, 0] = 1.0
+    costs[:, 1] = 2.0
+    plain = build_planning_units(arr, areas, target_cells=4)
+    units = build_planning_units(
+        arr,
+        areas,
+        intervention_costs={"restore": costs},
+        intervention_cost_bins={"restore": 2},
+        target_cells=4,
+    )
+    assert len(units.strata) == len(plain.strata) == 4
+    assert sorted(row["intervention_costs"]["restore"] for row in units.strata) == [
+        1.5,
+        1.5,
+        3.0,
+        3.0,
+    ]
+    model = build_model(units.strata, [_intervention()], [_goal(amount=8)])
+    assert len(model.group_records) == 2
+    result = solve_model(model)
+    assert result.objective_cost == pytest.approx(8 * 1.5)
+
+
+def test_missing_intervention_cost_excludes_only_that_intervention():
+    arr = np.full((4, 4), 3, dtype=np.int16)
+    costs = np.ones(arr.shape)
+    costs[0, :] = np.nan
+    other = {**_intervention(), "id": "other", "name": "Other"}
+    units = build_planning_units(
+        arr,
+        np.ones(arr.shape),
+        intervention_costs={"restore": costs},
+        target_cells=1,
+    )
+    model = build_model(
+        units.strata,
+        [_intervention(), other],
+        [_goal(amount=1), _goal(amount=1, id="other-target", intervention_ids=["other"])],
+    )
+    eligible_area = {"restore": 0.0, "other": 0.0}
+    for variable in model.variable_records:
+        group = model.group_records[variable["group_index"]]
+        eligible_area[variable["intervention_id"]] += group["area_km2"]
+    assert eligible_area == {"restore": 12.0, "other": 16.0}
 
 
 def test_exclusion_mask_unions_regions_and_land_cover_classes():
@@ -757,7 +806,9 @@ def test_compactness_slack_can_trade_cost_for_boundary():
     areas = np.ones(arr.shape, dtype=np.float64)
     costs = np.ones(arr.shape, dtype=np.float64)
     costs[1:3, 1:3] = 2.0
-    units = build_planning_units(arr, areas, cost_multipliers=costs, target_cells=10**9)
+    units = build_planning_units(
+        arr, areas, intervention_costs={"restore": costs}, target_cells=10**9
+    )
     interventions = [_intervention()]
     model = build_model(units.strata, interventions, [_goal(amount=4)])
     result = solve_model(model)
@@ -897,6 +948,38 @@ def test_optimize_allocation_reports_compactness_and_patches(tmp_path):
     patches = report["allocation"]["patches"]["by_intervention"]["restore"]
     assert patches["n_patches"] == 1
     assert patches["boundary_km"] == pytest.approx(8)
+
+
+def test_optimize_allocation_applies_per_intervention_cost_rasters(tmp_path):
+    pytest.importorskip("osgeo")
+    arr = np.full((4, 4), 3, dtype=np.int16)
+    costs = np.full(arr.shape, 3.0)
+    costs[:, :2] = 1.0
+    common = {
+        "geotransform": (0, 1, 0, 0, 0, -1),
+        "projection": "",
+        "output_path": str(tmp_path / "allocation.tif"),
+        "settings": {"planning_unit_target_cells": 4},
+    }
+    report, path = optimize_allocation(
+        arr,
+        np.ones(arr.shape),
+        [{**_intervention(), "relative_cost_per_km2": 2.0, "cost_classes": 2}],
+        [_goal(amount=8)],
+        intervention_costs={"restore": costs},
+        **common,
+    )
+    assert path is not None
+    assert report["cost_lp"] == pytest.approx(8 * 2.0 * 1.0)
+    with pytest.raises(ValueError, match="unknown interventions"):
+        optimize_allocation(
+            arr,
+            np.ones(arr.shape),
+            [_intervention()],
+            [_goal(amount=8)],
+            intervention_costs={"missing": costs},
+            **common,
+        )
 
 
 def test_optimizer_enforces_strata_limit_before_solving(tmp_path):
