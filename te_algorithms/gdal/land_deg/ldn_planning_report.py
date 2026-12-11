@@ -601,6 +601,12 @@ def save_ldn_planning_excel(
             ws.append(["Compactness method", compactness.get("method")])
             ws.append(
                 [
+                    "Exact compactness solve",
+                    "Skipped" if compactness.get("exact_solve_skipped") else "Used",
+                ]
+            )
+            ws.append(
+                [
                     "Compactness solver status",
                     compactness.get("milp_status", "not run"),
                 ]

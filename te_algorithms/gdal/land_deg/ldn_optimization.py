@@ -1569,6 +1569,25 @@ ADJACENCY_MODES = ("same_intervention", "any_intervention")
 DEFAULT_COMPACTNESS_TIME_LIMIT = 180
 DEFAULT_COMPACTNESS_MIP_GAP = 0.02
 DEFAULT_COMPACTNESS_STRENGTH = 1.0
+DEFAULT_COMPACTNESS_MAX_CANDIDATES = 3_000_000
+
+
+def compactness_skipped_warning(compactness_report: Mapping[str, Any]) -> str:
+    """Plain-language warning shown when the exact compactness solve is not used."""
+    reason = str(compactness_report.get("reason") or "").strip()
+    return " ".join(
+        part
+        for part in (
+            "Exact compactness solve skipped.",
+            reason,
+            (
+                "Intervention areas were grouped with a faster approximate method "
+                "instead, so they may be more scattered than an exact solve would "
+                "produce. Goals, budgets and limits are still met."
+            ),
+        )
+        if part
+    )
 
 
 def _write_reserve_seconds(time_limit: float) -> float:
@@ -2092,7 +2111,7 @@ def improve_compactness(
     strength: Optional[float] = None,
     adjacency_mode: str = "same_intervention",
     outer_edge_factor: float = 1.0,
-    max_candidates: int = 500_000,
+    max_candidates: int = DEFAULT_COMPACTNESS_MAX_CANDIDATES,
     backend: str = "scipy",
     time_limit: Optional[float] = None,
     threads: int = 0,
@@ -2168,6 +2187,7 @@ def improve_compactness(
         "maximum_loss_percent": float(max_loss_percent),
         "time_limit_seconds": time_limit,
         "mip_rel_gap_target": float(DEFAULT_COMPACTNESS_MIP_GAP),
+        "exact_solve_skipped": False,
     }
 
     tie_rule = _disaggregate_by_tie_rule(
@@ -2246,12 +2266,17 @@ def improve_compactness(
     if not pairs:
         report["reason"] = "No treated area to place."
     elif len(pairs) > max_candidates:
+        report["exact_solve_skipped"] = True
         report["reason"] = (
-            f"{len(pairs)} candidate stratum-intervention pairs exceed the limit of "
-            f"{max_candidates}; the greedy allocation is used."
+            f"The plan is too large for the exact compactness solve "
+            f"({len(pairs):,} candidate area-intervention combinations; the limit "
+            f"is {max_candidates:,})."
         )
     elif remaining is not None and remaining <= 0:
-        report["reason"] = "The shared deadline expired before the compactness MILP."
+        report["exact_solve_skipped"] = True
+        report["reason"] = (
+            "The time limit was reached before the exact compactness solve started."
+        )
     elif killed_callback and killed_callback():
         report["reason"] = "Cancelled before the compactness MILP."
     else:
@@ -2822,9 +2847,10 @@ def improve_compactness(
                 )
             else:
                 report["strength_source"] = "greedy_fallback"
+                report["exact_solve_skipped"] = True
                 report["reason"] = (
-                    "No compactness MILP produced a feasible solution; the best greedy "
-                    "or tie-rule placement is used."
+                    "The exact compactness solve did not find a solution within the "
+                    "time limit."
                 )
 
     if "strength_source" not in report:
@@ -3583,7 +3609,9 @@ def optimize_allocation(
     adjacency_mode = setting_values.get("compactness_adjacency", "same_intervention")
     time_limit = setting_values.get("max_run_seconds", 600)
     compactness_max_candidates = int(
-        setting_values.get("compactness_max_candidates", 500_000)
+        setting_values.get(
+            "compactness_max_candidates", DEFAULT_COMPACTNESS_MAX_CANDIDATES
+        )
     )
     compactness_time_limit = setting_values.get("compactness_time_limit_seconds")
     # Solver stages stop early enough to leave time for writing the rasters, so
@@ -3836,6 +3864,8 @@ def optimize_allocation(
         )
         stratum_demands = compact.stratum_demands
         report["compactness"] = compact.report
+        if compact.report.get("exact_solve_skipped"):
+            report["warnings"].append(compactness_skipped_warning(compact.report))
     if killed_callback and killed_callback():
         raise RuntimeError("Optimization cancelled before allocation writing.")
     allocation_report = write_allocation(

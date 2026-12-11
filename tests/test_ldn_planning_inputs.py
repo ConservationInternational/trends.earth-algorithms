@@ -268,7 +268,7 @@ def test_plan_sheet_reports_compactness_solver_outcome(tmp_path):
         return {
             row[0]: row[1]
             for row in sheet.iter_rows(values_only=True)
-            if row and str(row[0]).startswith("Compactness")
+            if row and str(row[0]).startswith(("Compactness", "Exact compactness"))
         }
 
     early_stop = rows(
@@ -284,6 +284,7 @@ def test_plan_sheet_reports_compactness_solver_outcome(tmp_path):
     assert early_stop == {
         "Compactness mode": "standard",
         "Compactness method": "milp",
+        "Exact compactness solve": "Used",
         "Compactness solver status": "feasible_limit",
         "Compactness optimality gap achieved (%)": 12.5,
         "Compactness optimality gap target (%)": 2.0,
@@ -293,10 +294,12 @@ def test_plan_sheet_reports_compactness_solver_outcome(tmp_path):
         {
             "mode": "slack",
             "method": "greedy",
+            "exact_solve_skipped": True,
             "mip_rel_gap_target": 0.02,
             "reason": "The shared deadline expired before the compactness MILP.",
         }
     )
+    assert skipped["Exact compactness solve"] == "Skipped"
     assert skipped["Compactness solver status"] == "not run"
     assert skipped["Compactness optimality gap achieved (%)"] is None
     assert rows({"mode": "off"}) == {"Compactness mode": "off"}

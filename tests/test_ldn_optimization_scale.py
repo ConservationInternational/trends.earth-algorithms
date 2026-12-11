@@ -306,7 +306,7 @@ def build_colombia_scenario(scale=1.0, seed=20301):
 def run_colombia_diagnostics(
     scale=1.0,
     time_limit=600.0,
-    max_candidates=500_000,
+    max_candidates=3_000_000,
     target_cells=500_000,
     backend="scipy",
     balances=("auto",),
@@ -552,7 +552,7 @@ if __name__ == "__main__":
         target_cells=max(1, int(500_000 * scale**2)),
         balances=tuple(os.environ.get("TE_LDN_BALANCES", "auto").split(",")),
         backend=os.environ.get("TE_LDN_BACKEND", "scipy"),
-        max_candidates=int(os.environ.get("TE_LDN_MAX_CANDIDATES", "500000")),
+        max_candidates=int(os.environ.get("TE_LDN_MAX_CANDIDATES", "3000000")),
         compactness_time_limit=float(
             os.environ.get("TE_LDN_COMPACTNESS_SECONDS", DEFAULT_COMPACTNESS_TIME_LIMIT)
         ),

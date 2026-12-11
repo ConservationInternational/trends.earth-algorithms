@@ -1043,10 +1043,33 @@ def test_optimize_allocation_reports_compactness_and_patches(tmp_path):
     assert path is not None
     assert report["compactness"]["mode"] == "balanced"
     assert report["settings"]["planning_unit_target_cells"] == 10**9
-    assert report["settings"]["compactness_max_candidates"] == 500_000
+    assert report["settings"]["compactness_max_candidates"] == 3_000_000
+    assert report["compactness"]["exact_solve_skipped"] is False
+    assert not any("compactness" in w.lower() for w in report["warnings"])
     patches = report["allocation"]["patches"]["by_intervention"]["restore"]
     assert patches["n_patches"] == 1
     assert patches["boundary_km"] == pytest.approx(8)
+
+
+def test_optimize_allocation_warns_when_exact_compactness_is_skipped(tmp_path):
+    pytest.importorskip("osgeo")
+    arr = np.full((4, 4), 3, dtype=np.int16)
+    report, path = optimize_allocation(
+        arr,
+        np.ones(arr.shape),
+        [_intervention()],
+        [_goal(amount=4)],
+        geotransform=(0, 1, 0, 0, 0, -1),
+        projection="",
+        output_path=str(tmp_path / "allocation.tif"),
+        settings={"compactness_max_candidates": 0},
+    )
+    assert path is not None
+    assert report["compactness"]["exact_solve_skipped"] is True
+    assert "too large" in report["compactness"]["reason"]
+    skipped = [w for w in report["warnings"] if "compactness solve skipped" in w]
+    assert len(skipped) == 1
+    assert "limit is 0" in skipped[0]
 
 
 def test_optimize_allocation_applies_per_intervention_cost_rasters(tmp_path):
