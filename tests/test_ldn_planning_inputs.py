@@ -257,6 +257,92 @@ def test_saved_plan_comparison_uses_geojson_jurisdiction_checksums(tmp_path):
         ldn_planning.compare_plans(missing, projection)
 
 
+def test_plan_sheet_reports_compactness_solver_outcome(tmp_path):
+    def rows(compactness):
+        path = tmp_path / "plan.xlsx"
+        report.save_ldn_planning_excel(
+            path,
+            optimization_summary={"status": "optimal", "compactness": compactness},
+        )
+        sheet = load_workbook(path)["LDN Plan"]
+        return {
+            row[0]: row[1]
+            for row in sheet.iter_rows(values_only=True)
+            if row and str(row[0]).startswith("Compactness")
+        }
+
+    early_stop = rows(
+        {
+            "mode": "standard",
+            "method": "milp",
+            "milp_status": "feasible_limit",
+            "milp_gap": 0.125,
+            "mip_rel_gap_target": 0.02,
+            "reason": "Best compactness MILP solution within the time limit.",
+        }
+    )
+    assert early_stop == {
+        "Compactness mode": "standard",
+        "Compactness method": "milp",
+        "Compactness solver status": "feasible_limit",
+        "Compactness optimality gap achieved (%)": 12.5,
+        "Compactness optimality gap target (%)": 2.0,
+        "Compactness note": "Best compactness MILP solution within the time limit.",
+    }
+    skipped = rows(
+        {
+            "mode": "slack",
+            "method": "greedy",
+            "mip_rel_gap_target": 0.02,
+            "reason": "The shared deadline expired before the compactness MILP.",
+        }
+    )
+    assert skipped["Compactness solver status"] == "not run"
+    assert skipped["Compactness optimality gap achieved (%)"] is None
+    assert rows({"mode": "off"}) == {"Compactness mode": "off"}
+
+
+def test_plan_sheet_summarizes_compactness_tradeoff(tmp_path):
+    path = tmp_path / "plan.xlsx"
+    report.save_ldn_planning_excel(
+        path,
+        optimization_summary={
+            "status": "optimal",
+            "compactness": {
+                "mode": "balanced",
+                "method": "milp",
+                "strength": 0.4,
+                "balance": "auto",
+                "maximum_loss_percent": 10.0,
+                "primary_objective": "cost",
+                "primary_loss_percent": 1.2,
+                "boundary_reduction_percent": 38.0,
+                "tradeoff_points": [
+                    {
+                        "label": "balanced",
+                        "primary_value": 1.2,
+                        "loss": 0.012,
+                        "boundary_km": 10.0,
+                    }
+                ],
+            },
+        },
+    )
+    rows = {
+        row[0]: row[1]
+        for row in load_workbook(path)["LDN Plan"].iter_rows(values_only=True)
+        if row
+    }
+
+    assert rows["Compactness balance"] == "auto"
+    assert rows["Actual primary-objective loss (%)"] == 1.2
+    assert rows["Boundary reduction (%)"] == 38.0
+    assert (
+        rows["Compactness summary"]
+        == "Reduced total edge length by 38.0% and increased cost by 1.2%."
+    )
+
+
 def test_reports_preserve_shapes_and_escape_formulas(tmp_path):
     optimization = {
         "status": "optimal",

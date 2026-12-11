@@ -1,6 +1,7 @@
 import numpy as np
 import pytest
 
+import te_algorithms.gdal.land_deg.ldn_optimization as optimization
 from te_algorithms.gdal.land_deg.ldn_optimization import (
     allocation_patch_metrics,
     build_allocation_arrays,
@@ -724,7 +725,7 @@ def _partial_strata(units, demands):
     return [s for s, area in used.items() if area < units.strata[s]["area_km2"] - 1e-9]
 
 
-def test_standard_compactness_prefers_block_at_equal_cost():
+def test_compactness_prefers_block_at_equal_cost():
     arr = np.full((4, 4), 3, dtype=np.int16)
     units, areas, model, result, interventions = _solved(arr, [_goal(amount=4)])
     compact = improve_compactness(units, areas, model, result, interventions)
@@ -733,6 +734,7 @@ def test_standard_compactness_prefers_block_at_equal_cost():
     assert boundaries["tie_rule"] == pytest.approx(10)
     assert boundaries["selected"] == pytest.approx(8)
     assert compact.report["milp_status"] == "optimal"
+    assert compact.report["primary_loss_percent"] == pytest.approx(0)
     assert compact.report["cost"] == pytest.approx(result.objective_cost)
     _, _, _, summary = build_allocation_arrays(
         arr,
@@ -764,44 +766,44 @@ def test_compactness_never_selects_untreated_units_or_splits_many():
     assert len(_partial_strata(units, compact.stratum_demands)) == 1
 
 
-@pytest.mark.parametrize(
-    ("slack_percent", "expected_boundary"),
-    [(25, 10), (50, 8)],
-)
-def test_compactness_slack_bounds_benefit_tradeoff(slack_percent, expected_boundary):
-    arr = np.full((4, 4), 3, dtype=np.int16)
-    checker = (np.indices(arr.shape).sum(axis=0) % 2).astype(np.float64)
-    units, areas, model, result, interventions = _solved(
-        arr, [_goal(amount=4), _maximize()], value_layers={"soc": checker}
+def test_compactness_balances_benefit_and_boundary_with_correct_direction():
+    arr = np.full((1, 4), 3, dtype=np.int16)
+    areas = np.ones(arr.shape, dtype=np.float64)
+    values = np.array([[1.0, 0.9, 0.9, 1.0]])
+    interventions = [_intervention()]
+    units = build_planning_units(
+        arr, areas, value_layers={"soc": values}, target_cells=10**9
     )
-    benefit = result.stages[-1]
-    assert benefit["kind"] == "benefit"
-    standard = improve_compactness(units, areas, model, result, interventions)
-    assert standard.report["model_boundary_km"]["selected"] == pytest.approx(16)
-    assert standard.report["stage_values"]["weighted"] == pytest.approx(
-        benefit["value"]
+    model = build_model(
+        units.strata,
+        interventions,
+        [_goal(amount=1), _maximize()],
+        objective="max_benefit",
+        budget=2,
+    )
+    result = solve_model(model)
+    efficient = improve_compactness(
+        units, areas, model, result, interventions, balance="efficient"
     )
     compact = improve_compactness(
-        units,
-        areas,
-        model,
-        result,
-        interventions,
-        mode="slack",
-        slack_percent=slack_percent,
+        units, areas, model, result, interventions, balance="compact"
     )
-    assert compact.report["model_boundary_km"]["selected"] == pytest.approx(
-        expected_boundary
+    assert efficient.report["strength"] > 0
+    assert compact.report["strength"] == pytest.approx(
+        4 * efficient.report["strength"]
     )
-    limit = compact.report["stage_limits"][-1]
-    assert limit["name"] == "weighted"
-    assert compact.report["stage_values"]["weighted"] <= limit["maximum"] + 1e-8
-    assert compact.report["stage_values"]["cost"] <= (
-        compact.report["stage_limits"][0]["maximum"] + 1e-8
+    assert compact.report["model_boundary_km"]["selected"] <= (
+        efficient.report["model_boundary_km"]["selected"] + 1e-8
     )
+    assert compact.report["primary_loss_percent"] <= 10.0 + 1e-8
+    assert compact.report["primary_objective"] == "benefit"
+    assert compact.report["primary_final"] <= (
+        compact.report["primary_optimum"] + 1e-8
+    )
+    assert compact.report["primary_final"] == pytest.approx(0.95, abs=0.06)
 
 
-def test_compactness_slack_can_trade_cost_for_boundary():
+def test_compactness_boundary_penalty_can_trade_cost_for_boundary():
     arr = np.full((4, 4), 3, dtype=np.int16)
     areas = np.ones(arr.shape, dtype=np.float64)
     costs = np.ones(arr.shape, dtype=np.float64)
@@ -812,20 +814,116 @@ def test_compactness_slack_can_trade_cost_for_boundary():
     interventions = [_intervention()]
     model = build_model(units.strata, interventions, [_goal(amount=4)])
     result = solve_model(model)
+    efficient = improve_compactness(
+        units, areas, model, result, interventions, strength=0
+    )
     compact = improve_compactness(
         units,
         areas,
         model,
         result,
         interventions,
-        mode="slack",
-        slack_percent=100,
+        strength=100,
+        max_loss_percent=50,
     )
 
-    assert compact.report["cost"] <= result.objective_cost * 2 + 1e-8
+    assert compact.report["cost"] <= result.objective_cost * 1.5 + 1e-8
     assert compact.report["cost"] > result.objective_cost
+    assert compact.report["cost"] >= efficient.report["cost"]
+    assert compact.report["model_boundary_km"]["selected"] <= (
+        efficient.report["model_boundary_km"]["selected"] + 1e-8
+    )
     assert compact.report["model_boundary_km"]["selected"] == pytest.approx(8)
-    assert compact.report["candidate_set"] == "all_variables_with_slack"
+    assert compact.report["candidate_set"] == "all_variables"
+
+
+def test_compactness_zero_cost_optimum_uses_finite_normalization():
+    arr = np.full((2, 2), 3, dtype=np.int16)
+    areas = np.ones(arr.shape, dtype=np.float64)
+    free = {**_intervention(), "relative_cost_per_km2": 0.0}
+    units = build_planning_units(arr, areas, target_cells=10**9)
+    model = build_model(units.strata, [free], [_goal(amount=2)])
+    result = solve_model(model)
+    compact = improve_compactness(units, areas, model, result, [free])
+
+    assert compact.report["primary_optimum"] == 0
+    assert np.isfinite(compact.report["strength"])
+    assert compact.report["primary_loss_percent"] == pytest.approx(0)
+
+
+def test_compactness_never_relaxes_best_progress_shortfall():
+    arr = np.full((2, 4), 3, dtype=np.int16)
+    areas = np.ones(arr.shape, dtype=np.float64)
+    values = np.arange(1, 9, dtype=np.float64).reshape(arr.shape)
+    interventions = [_intervention()]
+    units = build_planning_units(
+        arr, areas, value_layers={"soc": values}, target_cells=10**9
+    )
+    model = build_model(
+        units.strata,
+        interventions,
+        [_goal(amount=4), _maximize()],
+        objective="best_progress",
+        budget=2,
+    )
+    result = solve_model(model)
+    compact = improve_compactness(
+        units,
+        areas,
+        model,
+        result,
+        interventions,
+        strength=100,
+        max_loss_percent=50,
+    )
+
+    assert compact.report["stage_values"]["shortfall"] <= (
+        result.stages[0]["value"] + 1e-7
+    )
+
+
+def test_compactness_uses_preset_when_calibration_anchor_times_out(monkeypatch):
+    arr = np.full((2, 2), 3, dtype=np.int16)
+    areas = np.ones(arr.shape, dtype=np.float64)
+    units, _, model, result, interventions = _solved(arr, [_goal(amount=2)])
+    calls = []
+
+    def solve_with_timeout(
+        objective,
+        integrality,
+        lower,
+        upper,
+        matrix,
+        row_lower,
+        row_upper,
+        backend,
+        time_limit,
+        threads,
+        warm_start,
+        killed_callback,
+        mip_rel_gap,
+    ):
+        calls.append(warm_start)
+        if len(calls) == 1:
+            return "time_limit", None, None
+        if len(calls) == 2:
+            return "optimal", warm_start.copy(), 0.0
+        return "time_limit", None, None
+
+    monkeypatch.setattr(optimization, "_solve_milp", solve_with_timeout)
+    compact = improve_compactness(
+        units, areas, model, result, interventions, time_limit=10
+    )
+
+    assert compact.report["strength_source"] == "preset_fallback"
+    assert compact.report["strength"] == pytest.approx(
+        optimization.DEFAULT_COMPACTNESS_STRENGTH
+    )
+    assert set(compact.report["solver_stages"]) == {
+        "anchor_optimal",
+        "anchor_compact",
+        "balanced",
+    }
 
 
 def test_greedy_fallback_is_deterministic_with_one_partial_unit_per_group():
@@ -846,6 +944,7 @@ def test_greedy_fallback_is_deterministic_with_one_partial_unit_per_group():
         for _ in range(2)
     ]
     assert runs[0].report["method"] in ("greedy", "tie_rule")
+    assert runs[0].report["strength_source"] == "greedy_fallback"
     assert runs[0].stratum_demands == runs[1].stratum_demands
     totals = {}
     for (_, intervention_id), area in runs[0].stratum_demands.items():
@@ -942,7 +1041,7 @@ def test_optimize_allocation_reports_compactness_and_patches(tmp_path):
         settings={"planning_unit_target_cells": 10**9},
     )
     assert path is not None
-    assert report["compactness"]["mode"] == "standard"
+    assert report["compactness"]["mode"] == "balanced"
     assert report["settings"]["planning_unit_target_cells"] == 10**9
     assert report["settings"]["compactness_max_candidates"] == 500_000
     patches = report["allocation"]["patches"]["by_intervention"]["restore"]
@@ -1080,7 +1179,7 @@ def test_writer_noise_round_up_never_exceeds_at_most_goal(capped, expected_pixel
 
 @pytest.mark.parametrize(
     ("max_run_seconds", "cap", "expected_limit"),
-    [(600, 180, 180), (100, 180, 90), (600, None, 540)],
+    [(600, 180, 180), (100, 180, 90), (600, None, 180)],
 )
 def test_compactness_time_limit_leaves_time_for_writing(
     tmp_path, max_run_seconds, cap, expected_limit
@@ -1140,7 +1239,7 @@ def test_most_soc_on_30_percent_of_forest_matches_brute_force(tmp_path):
         settings={
             "planning_unit_target_cells": 10**9,
             "objective": "max_benefit",
-            "compactness": "off",
+            "compactness": False,
         },
     )
     assert path is not None
@@ -1184,7 +1283,7 @@ def test_value_nodata_and_exclusions_make_pixels_ineligible(tmp_path):
         settings={
             "planning_unit_target_cells": 10**9,
             "objective": "max_benefit",
-            "compactness": "off",
+            "compactness": False,
         },
     )
     from osgeo import gdal
@@ -1206,7 +1305,7 @@ def test_value_nodata_and_exclusions_make_pixels_ineligible(tmp_path):
             output_path=str(tmp_path / "empty.tif"),
             land_cover_scope=land_cover,
             value_layers={"soc": np.full(arr.shape, np.nan)},
-            settings={"objective": "max_benefit", "compactness": "off"},
+            settings={"objective": "max_benefit", "compactness": False},
         )
     with pytest.raises(ValueError, match="not supplied"):
         optimize_allocation(
@@ -1218,7 +1317,7 @@ def test_value_nodata_and_exclusions_make_pixels_ineligible(tmp_path):
             projection="",
             output_path=str(tmp_path / "missing.tif"),
             land_cover_scope=land_cover,
-            settings={"objective": "max_benefit", "compactness": "off"},
+            settings={"objective": "max_benefit", "compactness": False},
         )
 
 
@@ -1236,7 +1335,7 @@ def test_budget_report_shows_unspent_budget(tmp_path):
         settings={
             "objective": "best_progress",
             "budget": 10,
-            "compactness": "off",
+            "compactness": False,
         },
     )
     # Every pixel adds SOC, so the plan treats all 4 km² and leaves 6 unspent.

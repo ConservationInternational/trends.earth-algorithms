@@ -1562,13 +1562,13 @@ def solve_model(
     )
 
 
-COMPACTNESS_MODES = ("off", "standard", "slack")
 ADJACENCY_MODES = ("same_intervention", "any_intervention")
 # The compactness MILP gains little after a few minutes at national scale (about 0.3%
 # boundary from 120 s to 600 s for a Colombia-sized run), so it stops at whichever of
 # these comes first.
 DEFAULT_COMPACTNESS_TIME_LIMIT = 180
 DEFAULT_COMPACTNESS_MIP_GAP = 0.02
+DEFAULT_COMPACTNESS_STRENGTH = 1.0
 
 
 def _write_reserve_seconds(time_limit: float) -> float:
@@ -2087,8 +2087,9 @@ def improve_compactness(
     model: OptimizationModel,
     result: OptimizationResult,
     interventions: Sequence[Any],
-    mode: str = "standard",
-    slack_percent: float = 5.0,
+    balance: str = "auto",
+    max_loss_percent: float = 10.0,
+    strength: Optional[float] = None,
     adjacency_mode: str = "same_intervention",
     outer_edge_factor: float = 1.0,
     max_candidates: int = 500_000,
@@ -2097,33 +2098,28 @@ def improve_compactness(
     threads: int = 0,
     killed_callback=None,
     adjacency: Optional[StratumAdjacency] = None,
-    mip_rel_gap: float = DEFAULT_COMPACTNESS_MIP_GAP,
 ) -> CompactnessResult:
     """Choose which strata receive the LP's treated area so patches are compact.
 
-    ``standard`` holds every solver stage (shortfall, cost and benefit) at its
-    solved value and minimizes boundary length. ``slack`` allows each stage to
-    deteriorate by at most ``slack_percent`` of its solved value, then minimizes
-    boundary length.     Candidates include all variables when slack is allowed, or the LP's
-    variables in use plus any variable no dearer per km² than the dearest one in
-    use in standard mode. A greedy region-growing allocation and the tie-rule
-    allocation are always computed; the more compact of the two warm-starts
-    highspy and is returned when the MILP is skipped, fails, or is not better.
-    The MILP stops at ``time_limit`` or once its relative gap is within
-    ``mip_rel_gap``.
+    Target shortfall and hard constraints stay fixed. A normalized loss on the
+    primary objective is traded against boundary length, with a maximum-loss cap.
+    A greedy region-growing allocation and the tie-rule allocation provide a
+    fallback and warm start. The MILP stops at ``time_limit`` or its fixed gap.
     """
     from scipy.sparse import coo_matrix, csr_matrix, hstack, vstack
 
-    if mode not in ("standard", "slack"):
-        raise ValueError(f"Unsupported compactness mode: {mode!r}.")
+    if balance not in ("auto", "efficient", "compact"):
+        raise ValueError(f"Unsupported compactness balance: {balance!r}.")
     if adjacency_mode not in ADJACENCY_MODES:
         raise ValueError(f"Unsupported compactness adjacency: {adjacency_mode!r}.")
     if not 0 <= outer_edge_factor <= 1:
         raise ValueError("outer_edge_factor must be between zero and one.")
-    if not 0 <= slack_percent <= 100:
-        raise ValueError("compactness slack must be between zero and 100 percent.")
-    if not 0 <= mip_rel_gap < 1:
-        raise ValueError("mip_rel_gap must be at least zero and below one.")
+    if not 0 <= max_loss_percent <= 50:
+        raise ValueError("compactness maximum loss must be between zero and 50 percent.")
+    if strength is not None and (not math.isfinite(strength) or strength < 0):
+        raise ValueError("compactness strength must be non-negative.")
+    if not math.isfinite(max_loss_percent):
+        raise ValueError("compactness maximum loss must be finite.")
     if result.status != "optimal":
         raise ValueError("Compactness requires an optimal LP solution.")
     if planning_units.stratum_ids is None:
@@ -2144,13 +2140,14 @@ def improve_compactness(
             outer_km=np.pad(adjacency.outer_km, (0, n_strata - adjacency.n_strata)),
         )
     perimeter = adjacency.perimeter(outer_edge_factor)
-    _, _, a_min, a_max = _stratum_pixel_index(
+    _, _, a_min, _ = _stratum_pixel_index(
         planning_units.stratum_ids, pixel_areas_km2, n_strata
     )
 
     records = model.variable_records
     x_count = len(records)
     values = np.asarray(result.variable_values, dtype=np.float64)
+    selected_lp_values = values.copy()
     support = [v for v in range(x_count) if values[v] > _AREA_TOL]
     group_strata = {
         int(records[v]["group_index"]): sorted(
@@ -2164,12 +2161,13 @@ def improve_compactness(
     }
     intervention_order = [_as_mapping(row)["id"] for row in interventions]
     report: dict[str, Any] = {
-        "mode": mode,
+        "mode": "balanced",
+        "balance": balance,
         "adjacency": adjacency_mode,
         "outer_edge_factor": float(outer_edge_factor),
-        "maximum_slack_percent": (float(slack_percent) if mode == "slack" else 0.0),
+        "maximum_loss_percent": float(max_loss_percent),
         "time_limit_seconds": time_limit,
-        "mip_rel_gap_target": float(mip_rel_gap),
+        "mip_rel_gap_target": float(DEFAULT_COMPACTNESS_MIP_GAP),
     }
 
     tie_rule = _disaggregate_by_tie_rule(
@@ -2208,7 +2206,7 @@ def improve_compactness(
     }
     report["method"] = "greedy"
     # Both placements meet every stage lock; the fallback is the more compact one.
-    if tie_boundary < greedy_boundary:
+    if tie_boundary <= greedy_boundary:
         greedy, greedy_boundary = tie_allocation, tie_boundary
         report["method"] = "tie_rule"
     chosen = greedy
@@ -2223,23 +2221,9 @@ def improve_compactness(
             if 0 <= int(s) < n_strata
         ]
 
-    # Variables no dearer per km² than the dearest one in use can substitute at no
-    # extra cost (the cost lock is enforced). Fall back to the LP support if too big.
-    max_support_cost = max((float(model.cost[v]) for v in support), default=0.0)
-    allow_higher_cost = mode == "slack" and slack_percent > 0
-    extended = (
-        list(range(x_count))
-        if allow_higher_cost
-        else [
-            v
-            for v in range(x_count)
-            if v in set(support) or float(model.cost[v]) <= max_support_cost + 1e-12
-        ]
-    )
+    extended = list(range(x_count))
     pairs = candidate_pairs(extended)
-    report["candidate_set"] = (
-        "all_variables_with_slack" if allow_higher_cost else "equal_or_lower_cost"
-    )
+    report["candidate_set"] = "all_variables"
     if len(pairs) > max_candidates:
         pairs = candidate_pairs(support)
         report["candidate_set"] = "lp_support_candidate_limit"
@@ -2352,8 +2336,8 @@ def improve_compactness(
         for s, j in strata_column.items():
             ks = pairs_of_stratum[s]
             add_row([(x_base + k, 1.0) for k in ks], -np.inf, stratum_areas[s])
-            # "Full" means within one pixel of the stratum area, matching whole pixels.
-            full_area = max(stratum_areas[s] - a_max[s], 0.0)
+            # At most one selected stratum per group may remain partially treated.
+            full_area = stratum_areas[s]
             add_row(
                 [(f_base + j, full_area)] + [(x_base + k, -1.0) for k in ks],
                 -np.inf,
@@ -2378,34 +2362,56 @@ def improve_compactness(
             add_row([(z_base + e, 1.0), (col_b, -1.0)], -np.inf, 0.0)
 
         def tolerance(value):
-            return max(1e-7, 1e-6 * abs(value))
+            return max(1e-9, 1e-9 * abs(value))
 
-        lock_rows = []
-        stage_limits = []
-        for stage in result.stages:
-            value = float(stage["value"])
-            numerical_tolerance = tolerance(value)
-            slack_allowance = (
-                abs(value) * slack_percent / 100.0 if mode == "slack" else 0.0
+        benefit_stage = next(
+            (stage for stage in result.stages if stage["kind"] == "benefit"), None
+        )
+        primary_is_cost = model.objective == "min_cost" or benefit_stage is None
+        primary_stage = (
+            next((stage for stage in result.stages if stage["kind"] == "cost"), None)
+            if primary_is_cost
+            else benefit_stage
+        )
+        if primary_is_cost:
+            primary = np.asarray(model.cost, dtype=np.float64)
+        else:
+            if primary_stage is None:
+                raise RuntimeError("The maximized compactness objective has no LP stage.")
+            primary = -np.asarray(primary_stage["vector"], dtype=np.float64)
+        primary_value = float(primary[:n_lp] @ values[:n_lp])
+        primary_scale = max(abs(primary_value), 1e-12)
+        primary_sign = 1.0 if primary_is_cost else -1.0
+        loss_cap = float(max_loss_percent) / 100.0
+        primary_lower = (
+            -np.inf if primary_is_cost else primary_value - loss_cap * primary_scale
+        )
+        primary_upper = (
+            primary_value + loss_cap * primary_scale if primary_is_cost else np.inf
+        )
+        add_row(
+            [(col, float(primary[col])) for col in np.flatnonzero(primary)],
+            primary_lower,
+            primary_upper,
+        )
+        if model.objective == "best_progress":
+            shortfall_stage = next(
+                (stage for stage in result.stages if stage["kind"] == "shortfall"),
+                None,
             )
-            maximum = value + numerical_tolerance + slack_allowance
-            lock_rows.append((stage["vector"], -np.inf, maximum))
-            stage_limits.append(
-                {
-                    "kind": stage["kind"],
-                    "name": stage["name"],
-                    "attained_value": value,
-                    "maximum": maximum,
-                    "slack_allowance": slack_allowance,
-                }
-            )
-        report["stage_limits"] = stage_limits
-        for vector, lower, upper in lock_rows:
-            add_row(
-                [(col, float(vector[col])) for col in np.flatnonzero(vector)],
-                lower,
-                upper,
-            )
+            if shortfall_stage is not None:
+                shortfall_value = float(shortfall_stage["value"])
+                add_row(
+                    [
+                        (col, float(shortfall_stage["vector"][col]))
+                        for col in np.flatnonzero(shortfall_stage["vector"])
+                    ],
+                    -np.inf,
+                    shortfall_value + tolerance(shortfall_value),
+                )
+        report["primary_objective"] = "cost" if primary_is_cost else "benefit"
+        report["primary_optimum"] = primary_value
+        report["primary_loss_cap"] = loss_cap
 
         extra = coo_matrix(
             (coefs, (rows, cols)), shape=(len(row_lower), n_total)
@@ -2434,19 +2440,19 @@ def improve_compactness(
         integrality = np.zeros(n_total, dtype=np.uint8)
         integrality[y_base:z_base] = 1
 
-        objective = np.zeros(n_total)
+        boundary_objective = np.zeros(n_total)
         if adjacency_mode == "same_intervention":
             for k, (s, _) in enumerate(pairs):
-                objective[y_base + k] = perimeter[s]
+                boundary_objective[y_base + k] = perimeter[s]
         else:
             for s, j in strata_column.items():
-                objective[big_y_base + j] = perimeter[s]
+                boundary_objective[big_y_base + j] = perimeter[s]
         for e, (_, _, length) in enumerate(edge_rows):
-            objective[z_base + e] = -2.0 * length
+            boundary_objective[z_base + e] = -2.0 * length
         # A remainder is charged as an isolated pixel's perimeter, as written.
         for k, (s, _) in enumerate(pairs):
             if a_min[s] > 0:
-                objective[u_base + k] = 4.0 / np.sqrt(a_min[s])
+                boundary_objective[u_base + k] = 4.0 / np.sqrt(a_min[s])
         # The greedy allocation mapped onto MILP columns: a feasible warm start in
         # normal cases and the benchmark the MILP must beat.
         warm = np.zeros(n_total)
@@ -2460,64 +2466,370 @@ def improve_compactness(
         for s, j in strata_column.items():
             used = any(warm[y_base + k] for k in pairs_of_stratum[s])
             warm[big_y_base + j] = 1.0 if used else 0.0
-            full_area = max(stratum_areas[s] - a_max[s], 0.0)
+            full_area = stratum_areas[s]
             warm[f_base + j] = (
                 1.0 if used and stratum_total[s] >= full_area - 1e-9 else 0.0
             )
         for e, (col_a, col_b, _) in enumerate(edge_rows):
             warm[z_base + e] = min(warm[col_a], warm[col_b])
 
-        milp_started = time.monotonic()
-        status, solution, gap = _solve_milp(
-            objective,
-            integrality,
-            lower,
-            upper,
+        primary_row = np.zeros(n_total)
+        primary_row[:n_lp] = primary
+
+        def with_row(base_matrix, base_lower, base_upper, vector, low, high):
+            row = csr_matrix(vector.reshape(1, -1))
+            return (
+                vstack((base_matrix, row), format="csr"),
+                np.append(base_lower, low),
+                np.append(base_upper, high),
+            )
+
+        # Anchor A is the most compact solution at the original optimum.
+        anchor_a_matrix, anchor_a_lower, anchor_a_upper = with_row(
             matrix,
             lower_rows,
             upper_rows,
-            backend,
-            remaining,
-            threads,
-            warm,
-            killed_callback,
-            mip_rel_gap,
+            primary_row,
+            primary_value - tolerance(primary_value),
+            primary_value + tolerance(primary_value),
         )
+        boundary_zero = max(
+            min(tie_boundary, greedy_boundary),
+            1e-12,
+        )
+        selection_objective = boundary_objective.copy()
+        selection_objective[f_base:z_base] += 1e-7 * boundary_zero
+        solve_records: dict[str, dict[str, Any]] = {}
+        candidate_solutions: dict[str, np.ndarray] = {}
+        run_started = time.monotonic()
+
+        def solve_anchor(name, objective_vector, solve_matrix, solve_lower, solve_upper, start):
+            elapsed = time.monotonic() - run_started
+            budget_left = None if time_limit is None else max(0.0, time_limit - elapsed)
+            planned_solves_left = max(1, 3 - len(solve_records))
+            allocation = (
+                None
+                if budget_left is None
+                else budget_left / planned_solves_left
+            )
+            milp_started = time.monotonic()
+            if killed_callback and killed_callback():
+                status, solution, gap = "cancelled", None, None
+            elif allocation is not None and allocation <= 0:
+                status, solution, gap = "time_limit", None, None
+            else:
+                status, solution, gap = _solve_milp(
+                    objective_vector,
+                    integrality,
+                    lower,
+                    upper,
+                    solve_matrix,
+                    solve_lower,
+                    solve_upper,
+                    backend,
+                    allocation,
+                    threads,
+                    start,
+                    killed_callback,
+                    DEFAULT_COMPACTNESS_MIP_GAP,
+                )
+            solve_records[name] = {
+                "status": status,
+                "gap": gap,
+                "seconds": time.monotonic() - milp_started,
+            }
+            if solution is not None:
+                candidate_solutions[name] = solution
+            return solution
+
+        anchor_a = solve_anchor(
+            "anchor_optimal",
+            selection_objective,
+            anchor_a_matrix,
+            anchor_a_lower,
+            anchor_a_upper,
+            warm,
+        )
+        if anchor_a is not None:
+            warm = anchor_a
+        anchor_b = solve_anchor(
+            "anchor_compact",
+            selection_objective,
+            matrix,
+            lower_rows,
+            upper_rows,
+            warm,
+        )
+        if anchor_b is not None:
+            warm = anchor_b
+
+        def primary_loss(solution):
+            return max(
+                0.0,
+                primary_sign
+                * (float(primary[:n_lp] @ solution[:n_lp]) - primary_value)
+                / primary_scale,
+            )
+
+        anchor_a_boundary = (
+            float(boundary_objective @ anchor_a)
+            if anchor_a is not None
+            else min(tie_boundary, greedy_boundary)
+        )
+        anchor_b_boundary = (
+            float(boundary_objective @ anchor_b)
+            if anchor_b is not None
+            else min(tie_boundary, greedy_boundary)
+        )
+        anchor_b_loss = primary_loss(anchor_b) if anchor_b is not None else 0.0
+        boundary_gain = max(0.0, anchor_a_boundary - anchor_b_boundary)
+        calibration_complete = anchor_a is not None and anchor_b is not None
+        if strength is not None:
+            calibrated_strength = float(strength)
+            strength_source = "override"
+        elif not calibration_complete:
+            calibrated_strength = DEFAULT_COMPACTNESS_STRENGTH
+            strength_source = "preset_fallback"
+        elif boundary_gain <= max(1e-9, 1e-9 * abs(anchor_a_boundary)):
+            calibrated_strength = 0.0
+            strength_source = "degenerate_no_boundary_gain"
+        elif anchor_b_loss <= 1e-9:
+            calibrated_strength = 0.0
+            strength_source = "degenerate_free_compactness"
+        else:
+            calibrated_strength = (
+                anchor_b_loss / (boundary_gain / boundary_zero)
+            )
+            strength_source = "auto"
+        balance_multiplier = (
+            1.0
+            if strength is not None
+            else {"auto": 1.0, "efficient": 0.5, "compact": 2.0}[balance]
+        )
+        applied_strength = calibrated_strength * balance_multiplier
         report.update(
             {
-                "milp_status": status,
-                "milp_gap": gap,
-                "milp_seconds": time.monotonic() - milp_started,
-                "milp_columns": n_total,
-                "milp_rows": matrix.shape[0],
+                "strength": applied_strength,
+                "strength_source": strength_source,
+                "balance_multiplier": balance_multiplier,
+                "anchor_points": {
+                    "optimal": {
+                        "primary_value": primary_value,
+                        "loss": 0.0,
+                        "boundary_km": anchor_a_boundary,
+                    },
+                    "compact": {
+                        "primary_value": (
+                            float(primary[:n_lp] @ anchor_b[:n_lp])
+                            if anchor_b is not None
+                            else None
+                        ),
+                        "loss": anchor_b_loss,
+                        "boundary_km": anchor_b_boundary,
+                    },
+                },
             }
         )
-        if solution is not None:
-            milp_value = float(objective @ solution)
-            greedy_value = float(objective @ warm)
-            if milp_value < greedy_value - max(1e-9, 1e-9 * abs(greedy_value)):
-                chosen = _fold_slivers(
-                    {
-                        (s, v): float(solution[x_base + k])
-                        for k, (s, v) in enumerate(pairs)
-                        if solution[x_base + k] > _AREA_TOL
-                    },
-                    stratum_areas,
-                    a_min,
-                    records,
-                    model.cost,
+        objective = np.zeros(n_total)
+        objective[:n_lp] = primary_sign * primary[:n_lp] / primary_scale
+        objective += applied_strength * boundary_objective / boundary_zero
+        objective[f_base:z_base] += 1e-7
+        if strength_source == "degenerate_no_boundary_gain":
+            chosen_solution = anchor_a if anchor_a is not None else anchor_b
+        elif strength_source == "degenerate_free_compactness":
+            chosen_solution = anchor_b if anchor_b is not None else anchor_a
+        else:
+            balanced = solve_anchor(
+                "balanced",
+                objective,
+                matrix,
+                lower_rows,
+                upper_rows,
+                warm,
+            )
+            if balanced is not None:
+                candidate_solutions["balanced"] = balanced
+            ranked_solutions = [
+                (name, solution, float(objective @ solution))
+                for name, solution in candidate_solutions.items()
+            ]
+            fallback_totals = np.zeros(x_count)
+            fallback_strata: dict[int, float] = defaultdict(float)
+            for (stratum_id, variable_index), area in chosen.items():
+                fallback_totals[variable_index] += area
+                fallback_strata[stratum_id] += area
+            fallback_full_count = sum(
+                fallback_strata.get(stratum_id, 0.0)
+                >= stratum_areas[stratum_id] - 1e-9
+                for stratum_id in range(n_strata)
+                if fallback_strata.get(stratum_id, 0.0) > _AREA_TOL
+            )
+            fallback_score = (
+                primary_sign * float(primary[:x_count] @ fallback_totals) / primary_scale
+                + applied_strength
+                * _model_boundary(chosen, records, adjacency, perimeter, adjacency_mode)
+                / boundary_zero
+                + 1e-7 * fallback_full_count
+            )
+            best_solution = min(ranked_solutions, key=lambda item: item[2]) if ranked_solutions else None
+            chosen_solution = (
+                best_solution[1]
+                if best_solution is not None
+                and best_solution[2]
+                < fallback_score - 1e-9 * max(1.0, abs(fallback_score))
+                else None
+            )
+        report["solver_stages"] = solve_records
+        report["milp_columns"] = n_total
+        report["milp_rows"] = matrix.shape[0]
+        last_solver_stage = solve_records.get(
+            "balanced",
+            solve_records.get("anchor_compact", solve_records.get("anchor_optimal", {})),
+        )
+        report["milp_status"] = last_solver_stage.get("status", "not_run")
+        report["milp_gap"] = last_solver_stage.get("gap")
+        report["milp_seconds"] = sum(
+            stage["seconds"] for stage in solve_records.values()
+        )
+
+        if chosen_solution is not None:
+            chosen_solution = chosen_solution.copy()
+            selected_lp_values = chosen_solution[:n_lp].copy()
+            selected_source = min(
+                (
+                    (name, float(objective @ solution))
+                    for name, solution in candidate_solutions.items()
+                ),
+                key=lambda item: item[1],
+            )[0]
+            report["selected_anchor"] = selected_source
+
+            # Keep the chosen primary objective and boundary fixed while re-solving
+            # later lexicographic objectives over continuous allocation variables.
+            chosen_primary = float(primary[:n_lp] @ chosen_solution[:n_lp])
+            chosen_boundary = float(boundary_objective @ chosen_solution)
+            polish_matrix = matrix
+            polish_lower = lower_rows
+            polish_upper = upper_rows
+            polish_matrix, polish_lower, polish_upper = with_row(
+                polish_matrix,
+                polish_lower,
+                polish_upper,
+                primary_row,
+                chosen_primary - tolerance(chosen_primary),
+                chosen_primary + tolerance(chosen_primary),
+            )
+            polish_matrix, polish_lower, polish_upper = with_row(
+                polish_matrix,
+                polish_lower,
+                polish_upper,
+                boundary_objective,
+                chosen_boundary - tolerance(chosen_boundary),
+                chosen_boundary + tolerance(chosen_boundary),
+            )
+            polish_lower_bounds = lower.copy()
+            polish_upper_bounds = upper.copy()
+            polish_lower_bounds[y_base:z_base] = chosen_solution[y_base:z_base]
+            polish_upper_bounds[y_base:z_base] = chosen_solution[y_base:z_base]
+            continuous = np.zeros_like(integrality)
+            polish_status = []
+            primary_stage_index = next(
+                (
+                    index
+                    for index, stage in enumerate(result.stages)
+                    if stage is primary_stage
+                ),
+                -1,
+            )
+            for stage in result.stages[primary_stage_index + 1 :]:
+                if stage["kind"] == "shortfall":
+                    continue
+                objective_vector = np.zeros(n_total)
+                objective_vector[:n_lp] = stage["vector"][:n_lp]
+                polish_seconds = (
+                    None
+                    if time_limit is None
+                    else max(0.0, time_limit - (time.monotonic() - run_started))
                 )
-                report["method"] = "milp"
+                if polish_seconds is not None and polish_seconds <= 0:
+                    polish_status.append("time_limit")
+                    break
+                status, polished, _ = _solve_milp(
+                    objective_vector,
+                    continuous,
+                    polish_lower_bounds,
+                    polish_upper_bounds,
+                    polish_matrix,
+                    polish_lower,
+                    polish_upper,
+                    backend,
+                    polish_seconds,
+                    threads,
+                    chosen_solution,
+                    killed_callback,
+                    0.0,
+                )
+                polish_status.append(status)
+                if polished is None:
+                    break
+                chosen_solution = polished
+                stage_value = float(objective_vector @ chosen_solution)
+                polish_matrix, polish_lower, polish_upper = with_row(
+                    polish_matrix,
+                    polish_lower,
+                    polish_upper,
+                    objective_vector,
+                    -np.inf,
+                    stage_value + tolerance(stage_value),
+                )
+            selected_lp_values = chosen_solution[:n_lp].copy()
+            report["polish_status"] = polish_status
+            chosen = {
+                (s, v): float(chosen_solution[x_base + k])
+                for k, (s, v) in enumerate(pairs)
+                if chosen_solution[x_base + k] > _AREA_TOL
+            }
+            folded = _fold_slivers(
+                chosen,
+                stratum_areas,
+                a_min,
+                records,
+                model.cost,
+            )
+            folded_totals = np.zeros(x_count)
+            for (_, variable_index), area in folded.items():
+                folded_totals[variable_index] += area
+            folded_value = float(primary[:x_count] @ folded_totals)
+            folded_loss = max(
+                0.0,
+                primary_sign * (folded_value - primary_value) / primary_scale,
+            )
+            if (
+                folded_loss <= loss_cap + tolerance(loss_cap)
+                and _model_boundary(
+                    folded, records, adjacency, perimeter, adjacency_mode
+                )
+                <= _model_boundary(chosen, records, adjacency, perimeter, adjacency_mode)
+                + tolerance(chosen_boundary)
+            ):
+                chosen = folded
+            report["method"] = "milp"
+            report["reason"] = "Calibrated boundary-penalty optimization completed."
+        else:
+            if candidate_solutions:
                 report["reason"] = (
-                    "Compactness MILP solved within the gap tolerance."
-                    if status == "optimal"
-                    else "Best compactness MILP solution within the time limit."
+                    "The MILP did not improve on the greedy or tie-rule allocation."
                 )
             else:
-                report["reason"] = "The MILP did not improve on the greedy allocation."
-        else:
-            report["reason"] = f"Compactness MILP ended with status {status!r}."
+                report["strength_source"] = "greedy_fallback"
+                report["reason"] = (
+                    "No compactness MILP produced a feasible solution; the best greedy "
+                    "or tie-rule placement is used."
+                )
 
+    if "strength_source" not in report:
+        report["strength"] = 0.0
+        report["strength_source"] = "greedy_fallback"
     report["model_boundary_km"]["selected"] = _model_boundary(
         chosen, records, adjacency, perimeter, adjacency_mode
     )
@@ -2526,9 +2838,55 @@ def improve_compactness(
         group_totals[v] += area
     report["cost"] = float(model.cost[:x_count] @ group_totals)
     report["stage_values"] = {
-        stage["name"]: float(stage["vector"][:x_count] @ group_totals)
+        stage["name"]: float(stage["vector"] @ selected_lp_values)
         for stage in result.stages
     }
+    if "primary_optimum" in report:
+        primary_name = report["primary_objective"]
+        if primary_name == "cost":
+            final_primary = report["cost"]
+        else:
+            benefit_stage = next(
+                (stage for stage in result.stages if stage["kind"] == "benefit"), None
+            )
+            final_primary = (
+                -report["stage_values"][benefit_stage["name"]]
+                if benefit_stage is not None
+                else report["cost"]
+            )
+        denominator = max(abs(float(report["primary_optimum"])), 1e-12)
+        loss = max(
+            0.0,
+            (
+                final_primary - report["primary_optimum"]
+                if primary_name == "cost"
+                else report["primary_optimum"] - final_primary
+            )
+            / denominator,
+        )
+        selected_boundary = report["model_boundary_km"]["selected"]
+        anchor_a = report.get("anchor_points", {}).get("optimal", {})
+        anchor_boundary = anchor_a.get("boundary_km")
+        report["primary_final"] = float(final_primary)
+        report["primary_loss_percent"] = 100.0 * loss
+        report["boundary_reduction_percent"] = (
+            100.0 * (anchor_boundary - selected_boundary) / anchor_boundary
+            if anchor_boundary is not None and anchor_boundary > 0
+            else 0.0
+        )
+        report["tradeoff_points"] = [
+            {"label": "most efficient", **anchor_a},
+            {
+                "label": "balanced",
+                "primary_value": float(final_primary),
+                "loss": loss,
+                "boundary_km": selected_boundary,
+            },
+            {
+                "label": "most compact within cap",
+                **report.get("anchor_points", {}).get("compact", {}),
+            },
+        ]
     report["elapsed_seconds"] = time.monotonic() - started
     demands: dict[tuple[int, str], float] = defaultdict(float)
     for (s, v), area in chosen.items():
@@ -3212,20 +3570,22 @@ def optimize_allocation(
     """
     run_started = time.monotonic()
     setting_values = _as_mapping(settings) if settings is not None else {}
-    compactness = setting_values.get("compactness", "standard")
-    if compactness not in COMPACTNESS_MODES:
-        raise ValueError(f"Unsupported compactness mode: {compactness!r}.")
+    compactness = setting_values.get("compactness", True)
+    if not isinstance(compactness, bool):
+        raise ValueError("compactness must be a boolean.")
+    compactness_balance = setting_values.get("compactness_balance", "auto")
+    compactness_max_loss = float(
+        setting_values.get("compactness_max_loss_percent", 10.0)
+    )
+    compactness_strength = setting_values.get("compactness_strength")
+    if compactness_strength is not None:
+        compactness_strength = float(compactness_strength)
     adjacency_mode = setting_values.get("compactness_adjacency", "same_intervention")
     time_limit = setting_values.get("max_run_seconds", 600)
     compactness_max_candidates = int(
         setting_values.get("compactness_max_candidates", 500_000)
     )
-    compactness_time_limit = setting_values.get(
-        "compactness_time_limit_seconds", DEFAULT_COMPACTNESS_TIME_LIMIT
-    )
-    compactness_mip_gap = float(
-        setting_values.get("compactness_mip_gap", DEFAULT_COMPACTNESS_MIP_GAP)
-    )
+    compactness_time_limit = setting_values.get("compactness_time_limit_seconds")
     # Solver stages stop early enough to leave time for writing the rasters, so
     # the whole run ends within max_run_seconds.
     solve_deadline = (
@@ -3401,16 +3761,16 @@ def optimize_allocation(
             "planning_unit_size_km": setting_values.get("planning_unit_size_km"),
             "compactness_max_candidates": compactness_max_candidates,
             "compactness_time_limit_seconds": compactness_time_limit,
-            "compactness_mip_gap": compactness_mip_gap,
+            "compactness_mip_gap": DEFAULT_COMPACTNESS_MIP_GAP,
             "write_reserve_seconds": None
             if time_limit is None
             else _write_reserve_seconds(time_limit),
             "solver_backend": setting_values.get("solver_backend", "scipy"),
             "threads": setting_values.get("threads", 0),
             "compactness": compactness,
-            "compactness_slack_percent": float(
-                setting_values.get("compactness_slack_percent", 5.0)
-            ),
+            "compactness_balance": compactness_balance,
+            "compactness_max_loss_percent": compactness_max_loss,
+            "compactness_strength": compactness_strength,
             "compactness_adjacency": adjacency_mode,
             "objective_combination": model.combination,
             "objective_tolerance": model.tolerance,
@@ -3438,17 +3798,22 @@ def optimize_allocation(
             progress_callback(100.0)
         return report, None
     stratum_demands = None
-    if compactness == "off":
+    if not compactness:
         report["compactness"] = {"mode": "off"}
     else:
         if progress_callback:
             progress_callback(70.0)
         remaining = solve_seconds_left()
-        if compactness_time_limit is not None:
+        compactness_budget = (
+            DEFAULT_COMPACTNESS_TIME_LIMIT
+            if compactness_time_limit is None
+            else float(compactness_time_limit)
+        )
+        if remaining is None:
+            remaining = compactness_budget
+        else:
             remaining = (
-                float(compactness_time_limit)
-                if remaining is None
-                else min(remaining, float(compactness_time_limit))
+                min(remaining, compactness_budget)
             )
         compact = improve_compactness(
             planning_units,
@@ -3456,8 +3821,9 @@ def optimize_allocation(
             model,
             result,
             scoped_interventions,
-            mode=compactness,
-            slack_percent=float(setting_values.get("compactness_slack_percent", 5.0)),
+            balance=compactness_balance,
+            max_loss_percent=compactness_max_loss,
+            strength=compactness_strength,
             adjacency_mode=adjacency_mode,
             outer_edge_factor=float(
                 setting_values.get("compactness_outer_edge_factor", 1.0)
@@ -3467,7 +3833,6 @@ def optimize_allocation(
             time_limit=remaining,
             threads=setting_values.get("threads", 0),
             killed_callback=killed_callback,
-            mip_rel_gap=compactness_mip_gap,
         )
         stratum_demands = compact.stratum_demands
         report["compactness"] = compact.report
@@ -3487,7 +3852,7 @@ def optimize_allocation(
         value_layers=used_value_layers,
         arr_nodata=arr_nodata,
         stratum_demands=stratum_demands,
-        compact_fill=None if compactness == "off" else adjacency_mode,
+        compact_fill=None if not compactness else adjacency_mode,
         patch_min_area_km2=float(setting_values.get("patch_min_area_km2", 1.0)),
     )
     if model.budget is not None:

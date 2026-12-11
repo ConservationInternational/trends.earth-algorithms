@@ -9,6 +9,7 @@ Generates:
 import datetime as dt
 import json
 import logging
+import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -542,6 +543,12 @@ def _write_projection_summary_sheet(sheet, projection: Dict[str, Any]) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _percent(fraction: Optional[float]) -> Optional[float]:
+    if fraction is None or not math.isfinite(float(fraction)):
+        return None
+    return 100.0 * float(fraction)
+
+
 def save_ldn_planning_excel(
     output_path: Path,
     arr_summary: Optional[Dict[str, Any]] = None,
@@ -587,6 +594,85 @@ def save_ldn_planning_excel(
         units = optimization_summary.get("planning_units") or {}
         ws.append(["Excluded area (km²)", units.get("excluded_area_km2")])
         ws.append(["Area without value data (km²)", units.get("value_nodata_area_km2")])
+        compactness = optimization_summary.get("compactness") or {}
+        if compactness:
+            ws.append(["Compactness mode", compactness.get("mode")])
+        if compactness.get("mode", "off") != "off":
+            ws.append(["Compactness method", compactness.get("method")])
+            ws.append(
+                [
+                    "Compactness solver status",
+                    compactness.get("milp_status", "not run"),
+                ]
+            )
+            ws.append(
+                [
+                    "Compactness optimality gap achieved (%)",
+                    _percent(compactness.get("milp_gap")),
+                ]
+            )
+            ws.append(
+                [
+                    "Compactness optimality gap target (%)",
+                    _percent(compactness.get("mip_rel_gap_target")),
+                ]
+            )
+            ws.append(["Compactness note", compactness.get("reason")])
+            if compactness.get("strength") is not None:
+                ws.append(["Compactness balance", compactness.get("balance")])
+                ws.append(
+                    ["Compactness penalty strength (λ)", compactness.get("strength")]
+                )
+                ws.append(
+                    [
+                        "Maximum primary-objective loss (%)",
+                        compactness.get("maximum_loss_percent"),
+                    ]
+                )
+                ws.append(
+                    [
+                        "Actual primary-objective loss (%)",
+                        compactness.get("primary_loss_percent"),
+                    ]
+                )
+                ws.append(
+                    [
+                        "Boundary reduction (%)",
+                        compactness.get("boundary_reduction_percent"),
+                    ]
+                )
+                objective_name = compactness.get("primary_objective")
+                if objective_name in ("cost", "benefit"):
+                    outcome = (
+                        "increased cost"
+                        if objective_name == "cost"
+                        else "reduced benefit"
+                    )
+                    loss = compactness.get("primary_loss_percent")
+                    boundary_reduction = compactness.get(
+                        "boundary_reduction_percent"
+                    )
+                    if loss is not None and boundary_reduction is not None:
+                        ws.append(
+                            [
+                                "Compactness summary",
+                                (
+                                    f"Reduced total edge length by "
+                                    f"{float(boundary_reduction):.1f}% and "
+                                    f"{outcome} by {float(loss):.1f}%."
+                                ),
+                            ]
+                        )
+                for point in compactness.get("tradeoff_points") or []:
+                    ws.append(
+                        [
+                            "Compactness trade-off",
+                            point.get("label"),
+                            point.get("primary_value"),
+                            point.get("loss"),
+                            point.get("boundary_km"),
+                        ]
+                    )
         for warning in optimization_summary.get("warnings") or []:
             ws.append(["Warning", warning])
         ws.append([])
