@@ -12,52 +12,43 @@
 
 ## Build & Development Setup
 
-### Prerequisites
-```bash
-# System dependencies (Ubuntu/Debian)
-sudo apt-add-repository ppa:ubuntugis/ubuntugis-unstable
-sudo apt-get update
-sudo apt-get install gdal-bin libgdal-dev
+### Python Environment
 
-# Python dependencies
-python -m pip install --upgrade pip
-```
-
-### Installation & Development Setup
-**WARNING:** Full installation requires network access to GitHub for te_schemas dependency. For basic development:
-
-```bash
-# Install core dependencies first (works offline)
-pip install openpyxl backoff marshmallow defusedxml marshmallow-dataclass
-
-# Install dev tools
-pip install ruff pytest invoke sphinx sphinx_rtd_theme
-
-# Install GDAL to match system version
-pip install GDAL==`gdal-config --version`
-
-# For full installation (requires network):
-pip install -e .
-```
-
-**Network Issues:** If `pip install -e .` fails due to te_schemas git dependency timeout, install dependencies individually first.
+For host-side development and tests in this checkout, use the shared venv at `../trends.earth/venv`. Run its interpreter by absolute path; don't use this repository's `.venv`, create another environment, or install Python packages system-wide. If a Python dependency or tool is missing, install it into the shared venv with `V -m pip install <package>`. The CI workflow's apt and pip commands describe its isolated runner and are not local setup instructions.
 
 ### Build Commands
 
-**Always run these commands in this order:**
+From the repository root, run the relevant commands:
 
-1. **Linting** (matches CI): `ruff check --output-format=github .`
-2. **Testing**: `pytest -v` (requires te_schemas for full test suite)
-3. **Documentation**: `sphinx-build -b html docs/source docs/build` (from docs/ directory)
+```bash
+V=/home/azvoleff/Code/LandDegradation/trends.earth/venv/bin/python
+SCHEMAS=/home/azvoleff/Code/LandDegradation/trends.earth-schemas
+
+# Test this checkout against its local te_schemas dependency.
+PYTHONPATH="$PWD:$SCHEMAS" "$V" -m pytest -q
+
+# Run a focused test while iterating.
+PYTHONPATH="$PWD:$SCHEMAS" "$V" -m pytest -q tests/test_ldn_optimization.py
+
+# Lint (install ruff into the venv if it is missing).
+"$V" -m ruff check --output-format=github .
+
+# Build documentation when relevant (install Sphinx packages into the venv if missing).
+cd docs
+"$V" -m sphinx -b html source build
+```
+
+The full suite also needs `earthengine-api`, numpy, GDAL, and the other project dependencies. Install missing Python packages into the shared venv; do not install system packages or use system-wide pip. Use `PYTHONPATH` to select the local `te_schemas` checkout rather than replacing the venv's installed packages.
 
 ### Pre-commit Validation
 ```bash
 # Install pre-commit hooks
-pip install pre-commit
-pre-commit install
+V=/home/azvoleff/Code/LandDegradation/trends.earth/venv/bin/python
+"$V" -m pip install pre-commit
+"$(dirname "$V")/pre-commit" install
 
 # Manual validation
-pre-commit run --all-files
+"$(dirname "$V")/pre-commit" run --all-files
 ```
 
 ## Project Architecture
@@ -89,7 +80,7 @@ te_algorithms/
 
 ### GitHub Actions Workflows
 1. **ruff.yaml** - Code linting on every push/PR
-2. **test.yaml** - Test suite across Python 3.12-3.13 on Ubuntu
+2. **test.yaml** - Test suite across Python 3.12-3.14 on Ubuntu
 
 ### Known CI Issues & Workarounds
 - Tests require GDAL system packages (automatically installed in CI)
@@ -99,11 +90,9 @@ te_algorithms/
 ## Common Development Tasks
 
 ### Making Code Changes
-1. **Always** install dependencies first: `pip install openpyxl backoff marshmallow defusedxml marshmallow-dataclass`
-2. **Always** run linting before commits: `ruff check .`
-3. Fix linting issues with: `ruff check --fix .`
-4. Run tests: `pytest` (may fail without te_schemas)
-5. Check specific modules: `python -c "import te_algorithms; print(te_algorithms.__version__)"`
+1. Use the shared `../trends.earth/venv`; install any missing Python dependencies there, never system-wide.
+2. Run linting with `V -m ruff check .` and tests with `PYTHONPATH="$PWD:$SCHEMAS" "$V" -m pytest -q`.
+3. Check imports with `PYTHONPATH="$PWD:$SCHEMAS" "$V" -c "import te_algorithms; print(te_algorithms.__version__)"`.
 
 ### Version Management
 ```bash
@@ -118,20 +107,20 @@ invoke set-tag
 ```bash
 # Build docs locally (expect warnings for missing dependencies)
 cd docs/
-pip install sphinx sphinx_rtd_theme
-sphinx-build -b html source build
-# Note: Will show warnings for missing ee (earthengine-api) and numpy dependencies
+V=/home/azvoleff/Code/LandDegradation/trends.earth/venv/bin/python
+"$V" -m sphinx -b html source build
+# Install missing Sphinx packages into the shared venv, not system-wide.
 ```
 
 ## Common Issues & Solutions
 
 ### Installation Problems
 - **te_schemas timeout:** Install core dependencies individually first
-- **GDAL errors:** Ensure system GDAL packages installed before pip install
-- **Import errors:** Check te_algorithms is importable: `python -c "import te_algorithms"`
+- **GDAL errors:** Use the shared venv's GDAL bindings; do not install system-wide Python packages.
+- **Import errors:** Check te_algorithms is importable with the shared venv and local checkout paths: `PYTHONPATH="$PWD:$SCHEMAS" "$V" -c "import te_algorithms"`
 
 ### Testing Issues
-- **ModuleNotFoundError:** Install missing test dependencies: `pip install marshmallow-dataclass`
+- **ModuleNotFoundError:** Install missing test dependencies into `../trends.earth/venv` and rerun with the local checkout paths on `PYTHONPATH`.
 - **Schema errors:** Tests require te_schemas - may need network access
 
 ### Linting Issues (Current State)
