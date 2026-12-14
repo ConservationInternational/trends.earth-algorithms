@@ -260,6 +260,7 @@ def build_planning_units(
     goal_regions: Optional[Sequence[Mapping[str, Any]]] = None,
     risk_values: Optional[np.ndarray] = None,
     intervention_costs: Optional[Mapping[str, np.ndarray]] = None,
+    intervention_effectiveness: Optional[Mapping[str, np.ndarray]] = None,
     target_cells: int = 500_000,
     cell_size_km: Optional[float] = None,
     arr_nodata: int = -32768,
@@ -269,6 +270,7 @@ def build_planning_units(
     risk_bins: int = DEFAULT_VALUE_BINS,
     max_strata: int = DEFAULT_MAX_STRATA,
     intervention_cost_bins: Optional[Mapping[str, int]] = None,
+    intervention_effectiveness_bins: Optional[Mapping[str, int]] = None,
 ) -> PlanningUnits:
     """Derive aligned grid units and class/land-type/value strata.
 
@@ -292,13 +294,18 @@ def build_planning_units(
     into ``intervention_cost_bins`` quantile classes (default 32) that the
     optimizer uses to group strata. Strata are split only by whether each
     intervention has a cost; an intervention cannot treat pixels without one.
+    ``intervention_effectiveness`` maps intervention IDs to per-pixel
+    effectiveness multipliers in [0, 1] (NaN for nodata). Each stratum keeps
+    the area-weighted mean and is split by effectiveness quantile.
     If the actual number of strata exceeds ``max_strata``, construction stops
     before summaries and model construction, without coarsening any layer.
     """
     value_layers = dict(value_layers or {})
     value_layer_bins = dict(value_layer_bins or {})
     intervention_costs = dict(intervention_costs or {})
+    intervention_effectiveness = dict(intervention_effectiveness or {})
     intervention_cost_bins = dict(intervention_cost_bins or {})
+    intervention_effectiveness_bins = dict(intervention_effectiveness_bins or {})
     unknown_layers = set(value_layer_bins) - set(value_layers)
     if unknown_layers:
         raise ValueError(
@@ -310,8 +317,19 @@ def build_planning_units(
             "Cost class counts reference interventions without a cost raster: "
             f"{sorted(unknown_costs)}"
         )
-    if len(intervention_costs) > 62:
-        raise ValueError("At most 62 interventions can have a cost raster.")
+    unknown_effectiveness = set(intervention_effectiveness_bins) - set(
+        intervention_effectiveness
+    )
+    if unknown_effectiveness:
+        raise ValueError(
+            "Effectiveness class counts reference interventions without an "
+            f"effectiveness raster: {sorted(unknown_effectiveness)}"
+        )
+    if len(intervention_costs) > 62 or len(intervention_effectiveness) > 62:
+        raise ValueError(
+            "At most 62 interventions can have a cost raster and 62 can have "
+            "an effectiveness raster."
+        )
     layer_bins = {
         layer_id: value_layer_bins.get(layer_id, DEFAULT_VALUE_BINS)
         for layer_id in value_layers
@@ -322,9 +340,16 @@ def build_planning_units(
         )
         for intervention_id in intervention_costs
     }
+    effectiveness_bins = {
+        intervention_id: intervention_effectiveness_bins.get(
+            intervention_id, DEFAULT_VALUE_BINS
+        )
+        for intervention_id in intervention_effectiveness
+    }
     for name, count in [
         *layer_bins.items(),
         *cost_bins.items(),
+        *effectiveness_bins.items(),
         ("Risk", risk_bins),
     ]:
         if (
@@ -349,6 +374,7 @@ def build_planning_units(
         exclusion_mask,
         *value_layers.values(),
         *intervention_costs.values(),
+        *intervention_effectiveness.values(),
     )
     if arr.shape != shape or pixel_areas_km2.shape != shape:
         raise ValueError("ARR values and pixel areas must be two-dimensional.")
@@ -361,6 +387,15 @@ def build_planning_units(
             raise ValueError(
                 f"Cost raster values for intervention {intervention_id!r} must be "
                 "non-negative."
+            )
+    for intervention_id, effectiveness in intervention_effectiveness.items():
+        if np.any(
+            np.isfinite(effectiveness)
+            & ((effectiveness < 0) | (effectiveness > 1))
+        ):
+            raise ValueError(
+                f"Effectiveness raster values for intervention {intervention_id!r} "
+                "must be between zero and one."
             )
     if target_cells < 1:
         raise ValueError("target_cells must be at least one.")
@@ -467,9 +502,23 @@ def build_planning_units(
         cost_missing[~np.isfinite(intervention_costs[intervention_id])] |= np.int64(
             1 << index
         )
+    effectiveness_ids = list(intervention_effectiveness)
+    effectiveness_missing = np.zeros(shape, dtype=np.int64)
+    for index, intervention_id in enumerate(effectiveness_ids):
+        effectiveness_missing[
+            ~np.isfinite(intervention_effectiveness[intervention_id])
+        ] |= np.int64(1 << index)
     value_codes = [
         quantize(layer, eligible, layer_bins[layer_id])[0]
         for layer_id, layer in value_layers.items()
+    ]
+    effectiveness_codes = [
+        quantize(
+            intervention_effectiveness[intervention_id],
+            eligible & np.isfinite(intervention_effectiveness[intervention_id]),
+            effectiveness_bins[intervention_id],
+        )[0]
+        for intervention_id in effectiveness_ids
     ]
     group_keys = np.stack(
         (
@@ -479,6 +528,8 @@ def build_planning_units(
             region_signature[eligible].astype(np.int64),
             risk_codes[eligible],
             cost_missing[eligible],
+            effectiveness_missing[eligible],
+            *(codes[eligible] for codes in effectiveness_codes),
             *(codes[eligible] for codes in value_codes),
         ),
         axis=1,
@@ -508,6 +559,15 @@ def build_planning_units(
         intervention_id: area_mean(costs)
         for intervention_id, costs in intervention_costs.items()
     }
+    effectiveness_means = {
+        intervention_id: area_mean(values)
+        for intervention_id, values in intervention_effectiveness.items()
+    }
+    effectiveness_risk_means = {
+        intervention_id: area_mean(values * risk_values)
+        for intervention_id, values in intervention_effectiveness.items()
+        if risk_values is not None
+    }
     # Stratum-level cost classes group strata for the optimizer without
     # splitting them; strata lacking an intervention's cost get code -1.
     cost_class_codes = {}
@@ -515,6 +575,14 @@ def build_planning_units(
         available = (keys[:, 5] & (1 << index)) == 0
         cost_class_codes[intervention_id] = quantize(
             cost_means[intervention_id], available, cost_bins[intervention_id]
+        )[0]
+    effectiveness_class_codes = {}
+    for index, intervention_id in enumerate(effectiveness_ids):
+        available = (keys[:, 6] & (1 << index)) == 0
+        effectiveness_class_codes[intervention_id] = quantize(
+            effectiveness_means[intervention_id],
+            available,
+            effectiveness_bins[intervention_id],
         )[0]
     # Value totals: density per ha x 100 ha per km2 x km2.
     value_totals = {
@@ -537,13 +605,24 @@ def build_planning_units(
     }
     strata = []
     for idx, key in enumerate(keys):
-        unit_id, arr_class, land_type, signature, risk_code, missing = map(
-            int, key[:6]
-        )
+        (
+            unit_id,
+            arr_class,
+            land_type,
+            signature,
+            risk_code,
+            missing,
+            missing_effectiveness,
+        ) = map(int, key[:7])
         has_cost = [
             intervention_id
             for index, intervention_id in enumerate(cost_ids)
             if not missing & (1 << index)
+        ]
+        has_effectiveness = [
+            intervention_id
+            for index, intervention_id in enumerate(effectiveness_ids)
+            if not missing_effectiveness & (1 << index)
         ]
         strata.append(
             {
@@ -572,7 +651,30 @@ def build_planning_units(
                     for intervention_id in cost_ids
                     if intervention_id not in has_cost
                 ),
-                "value_codes": tuple(int(code) for code in key[6:]),
+                "intervention_effectiveness": {
+                    intervention_id: float(effectiveness_means[intervention_id][idx])
+                    for intervention_id in has_effectiveness
+                },
+                "effectiveness_codes": {
+                    intervention_id: int(effectiveness_class_codes[intervention_id][idx])
+                    for intervention_id in has_effectiveness
+                },
+                "effectiveness_unavailable": tuple(
+                    intervention_id
+                    for intervention_id in effectiveness_ids
+                    if intervention_id not in has_effectiveness
+                ),
+                "intervention_effectiveness_risk": {
+                    intervention_id: float(
+                        effectiveness_risk_means[intervention_id][idx]
+                    )
+                    for intervention_id in has_effectiveness
+                    if intervention_id in effectiveness_risk_means
+                },
+                "value_codes": tuple(
+                    int(code)
+                    for code in key[7 + len(effectiveness_ids) :]
+                ),
                 "values": {
                     layer_id: float(totals[idx])
                     for layer_id, totals in value_totals.items()
@@ -611,6 +713,8 @@ def _eligible_for_intervention_group(
         return False
     if intervention["id"] in group.get("cost_unavailable", ()):
         return False
+    if intervention["id"] in group.get("effectiveness_unavailable", ()):
+        return False
     land_types = intervention.get("land_types")
     return not land_types or int(group["land_type"]) in set(map(int, land_types))
 
@@ -624,7 +728,13 @@ def _goal_multiplier(
     counting = goal.get("counting", "treated_area")
     if counting == "treated_area":
         return 1.0
-    effectiveness = float(intervention.get("effectiveness", 1.0))
+    intervention_id = intervention["id"]
+    raster_effectiveness = float(
+        (group.get("intervention_effectiveness") or {}).get(intervention_id, 1.0)
+    )
+    effectiveness = (
+        float(intervention.get("effectiveness", 1.0)) * raster_effectiveness
+    )
     if counting == "effective_area":
         return effectiveness
     if counting in ("net_bau", "net_improvement_vs_bau"):
@@ -637,6 +747,14 @@ def _goal_multiplier(
             )
         if not 0 <= float(risk) <= 1:
             raise ValueError("Loss-risk assumptions must be between zero and one.")
+        raster_effectiveness_risk = (
+            group.get("intervention_effectiveness_risk") or {}
+        ).get(intervention_id)
+        if raster_effectiveness_risk is not None:
+            return (
+                float(intervention.get("effectiveness", 1.0))
+                * float(raster_effectiveness_risk)
+            )
         return effectiveness * float(risk)
     raise ValueError(f"Unsupported goal counting mode: {counting!r}.")
 
@@ -699,6 +817,8 @@ def _group_key(group: Mapping[str, Any]) -> tuple:
         group.get("risk_code", None if risk is None else float(risk)),
         tuple(sorted((group.get("cost_codes") or {}).items())),
         tuple(sorted(group.get("cost_unavailable", ()))),
+        tuple(sorted((group.get("effectiveness_codes") or {}).items())),
+        tuple(sorted(group.get("effectiveness_unavailable", ()))),
         tuple(group.get("value_codes", ())),
     )
 
@@ -759,6 +879,8 @@ def build_model(
                 "source_stratum_ids": [],
                 "_risk_area": 0.0,
                 "_cost_area": defaultdict(float),
+                "_effectiveness_area": defaultdict(float),
+                "_effectiveness_risk_area": defaultdict(float),
                 "values": {},
             }
         record = grouped[key]
@@ -768,6 +890,18 @@ def build_model(
             record["_risk_area"] += float(group["risk"]) * area
         for intervention_id, cost in (group.get("intervention_costs") or {}).items():
             record["_cost_area"][intervention_id] += float(cost) * area
+        for intervention_id, effectiveness in (
+            group.get("intervention_effectiveness") or {}
+        ).items():
+            record["_effectiveness_area"][intervention_id] += (
+                float(effectiveness) * area
+            )
+        for intervention_id, effectiveness_risk in (
+            group.get("intervention_effectiveness_risk") or {}
+        ).items():
+            record["_effectiveness_risk_area"][intervention_id] += (
+                float(effectiveness_risk) * area
+            )
         for layer_id, total in (group.get("values") or {}).items():
             record["values"][layer_id] = record["values"].get(layer_id, 0.0) + float(
                 total
@@ -782,6 +916,16 @@ def build_model(
         record["intervention_costs"] = {
             intervention_id: total / area
             for intervention_id, total in record.pop("_cost_area").items()
+        }
+        record["intervention_effectiveness"] = {
+            intervention_id: total / area
+            for intervention_id, total in record.pop("_effectiveness_area").items()
+        }
+        record["intervention_effectiveness_risk"] = {
+            intervention_id: total / area
+            for intervention_id, total in record.pop(
+                "_effectiveness_risk_area"
+            ).items()
         }
 
     variables: list[dict[str, Any]] = []
@@ -1770,7 +1914,9 @@ def _model_boundary(
     return total
 
 
-RankingKey = list[Tuple[Optional[str], float, dict[tuple[int, str], float]]]
+RankingKey = list[
+    Tuple[Optional[str], float, dict[tuple[int, str], float], Optional[str]]
+]
 
 
 def _ranking_keys(
@@ -1779,18 +1925,15 @@ def _ranking_keys(
     """Keys that rank strata and pixels by benefit, most important first.
 
     Each key is a list of ``(value_layer_id, factor, multiplier by (group,
-    intervention))`` terms; a location's key value is the sum over terms of
-    factor x multiplier x value density (1 for area goals). Weighted plans
-    have one key combining every objective goal with its normalized weight;
-    ordered plans have one key per objective goal in goal order.
+    intervention), counting mode)`` terms; a location's key value is the sum over terms of
+    factor x multiplier x value density (1 for area goals). Effective-area and
+    net-BAU constraints provide secondary keys for pixel-level tie-breaking.
     """
-    if not model.objective_goals:
-        return []
+    ranking = []
     scales = {
         row["id"]: float(row.get("scale") or 1.0)
         for row in (result.objectives if result is not None else [])
     }
-    terms = []
     for goal in model.objective_goals:
         by_pair = {
             (
@@ -1803,10 +1946,31 @@ def _ranking_keys(
             factor = goal["_sign"] * goal["_weight"] / scales.get(goal["id"], 1.0)
         else:
             factor = goal["_sign"]
-        terms.append((goal["_value_layer_id"], factor, by_pair))
+        ranking.append(
+            [
+                (goal["_value_layer_id"], factor, by_pair, goal.get("counting"))
+            ]
+        )
     if model.combination == "weighted":
-        return [terms]
-    return [[term] for term in terms]
+        ranking = [[term for terms in ranking for term in terms]] if ranking else []
+    for goal in model.goal_records:
+        if goal.get("counting") not in (
+            "effective_area",
+            "net_bau",
+            "net_improvement_vs_bau",
+        ):
+            continue
+        by_pair = {
+            (
+                int(model.variable_records[v]["group_index"]),
+                model.variable_records[v]["intervention_id"],
+            ): float(multiplier)
+            for v, multiplier in goal["_multipliers"].items()
+        }
+        ranking.append(
+            [(goal["_value_layer_id"], 1.0, by_pair, goal.get("counting"))]
+        )
+    return ranking
 
 
 def _stratum_rank(
@@ -1818,7 +1982,7 @@ def _stratum_rank(
     keys = []
     for key in ranking:
         total = 0.0
-        for layer_id, factor, by_pair in key:
+        for layer_id, factor, by_pair, _counting in key:
             multiplier = by_pair.get(pair)
             if not multiplier:
                 continue
@@ -3059,6 +3223,8 @@ def build_allocation_arrays(
     result: OptimizationResult,
     interventions: Sequence[Any],
     value_layers: Optional[Mapping[str, np.ndarray]] = None,
+    intervention_effectiveness: Optional[Mapping[str, np.ndarray]] = None,
+    risk_values: Optional[np.ndarray] = None,
     arr_nodata: int = -32768,
     stratum_demands: Optional[Mapping[tuple[int, str], float]] = None,
     compact_fill: Optional[str] = None,
@@ -3078,7 +3244,16 @@ def build_allocation_arrays(
     area and value goals sum each pixel's value (density x area), both times the
     goal's counting multiplier.
     """
-    _validate_raster_shapes(arr, land_types, pixel_areas_km2)
+    intervention_effectiveness = dict(intervention_effectiveness or {})
+    if risk_values is not None:
+        risk_values = np.asarray(risk_values, dtype=np.float64)
+    _validate_raster_shapes(
+        arr,
+        land_types,
+        pixel_areas_km2,
+        risk_values,
+        *intervention_effectiveness.values(),
+    )
     if result.status != "optimal":
         raise ValueError("Only an optimal LP solution can be disaggregated.")
     if planning_units.unit_ids.shape != arr.shape:
@@ -3104,6 +3279,12 @@ def build_allocation_arrays(
         ).ravel()
         * 100.0
         for layer_id in needed_layers
+    }
+    effectiveness_values = {
+        intervention_id: np.nan_to_num(
+            np.asarray(values, dtype=np.float64).ravel(), nan=0.0
+        )
+        for intervention_id, values in intervention_effectiveness.items()
     }
     intervention_rows = [_as_mapping(row) for row in interventions]
     intervention_by_id = {row["id"]: row for row in intervention_rows}
@@ -3204,16 +3385,53 @@ def build_allocation_arrays(
         positions = order[starts[stratum_id] : starts[stratum_id + 1]]
         return positions[~used.ravel()[positions]]
 
-    def pixel_keys(positions: np.ndarray, pair: tuple[int, str]) -> list[np.ndarray]:
+    def pixel_keys(
+        positions: np.ndarray,
+        pair: tuple[int, str],
+        stratum: Mapping[str, Any],
+        intervention_id: str,
+    ) -> list[np.ndarray]:
         keys = []
         for key in ranking:
             total = np.zeros(positions.size)
-            for layer_id, factor, by_pair in key:
+            for layer_id, factor, by_pair, counting in key:
                 multiplier = by_pair.get(pair)
                 if not multiplier:
                     continue
                 density = 1.0 if layer_id is None else densities[layer_id][positions]
-                total = total + factor * multiplier * density
+                pixel_multiplier = multiplier
+                if counting in ("effective_area", "net_bau", "net_improvement_vs_bau"):
+                    if intervention_id in effectiveness_values:
+                        pixel_effectiveness = effectiveness_values[intervention_id][
+                            positions
+                        ]
+                        if counting == "effective_area" or int(stratum["arr_class"]) == 3:
+                            mean_effectiveness = float(
+                                (stratum.get("intervention_effectiveness") or {}).get(
+                                    intervention_id, 0.0
+                                )
+                            )
+                            if mean_effectiveness > 0:
+                                pixel_multiplier *= (
+                                    pixel_effectiveness / mean_effectiveness
+                                )
+                        elif risk_values is not None:
+                            pixel_risk = np.nan_to_num(
+                                risk_values.ravel()[positions], nan=0.0
+                            )
+                            mean_effectiveness_risk = float(
+                                (
+                                    stratum.get("intervention_effectiveness_risk")
+                                    or {}
+                                ).get(intervention_id, 0.0)
+                            )
+                            if mean_effectiveness_risk > 0:
+                                pixel_multiplier = multiplier * (
+                                    pixel_effectiveness
+                                    * pixel_risk
+                                    / mean_effectiveness_risk
+                                )
+                total = total + factor * pixel_multiplier * density
             keys.append(total)
         return keys
 
@@ -3223,7 +3441,7 @@ def build_allocation_arrays(
         if positions.size == 0:
             return target_area
         pair = (group_of_stratum.get(stratum_id, -1), intervention_id)
-        keys = pixel_keys(positions, pair)
+        keys = pixel_keys(positions, pair, stratum, intervention_id)
         if compact:
             treated = (
                 intervention_raster == intervention_codes[intervention_id]
@@ -3253,8 +3471,35 @@ def build_allocation_arrays(
                 ]
                 actual_by_variable[(stratum_id, intervention_id)] += area
                 totals[None] += area
+                intervention = intervention_by_id[intervention_id]
+                effectiveness = float(intervention.get("effectiveness", 1.0))
+                if intervention_id in effectiveness_values:
+                    effectiveness *= float(
+                        effectiveness_values[intervention_id][position]
+                    )
+                arr_class = int(stratum["arr_class"])
+                risk = (
+                    float(risk_values.ravel()[position])
+                    if risk_values is not None
+                    and np.isfinite(risk_values.ravel()[position])
+                    else 0.0
+                )
+                totals[("effective_area", None)] += area * effectiveness
+                totals[("net_bau", None)] += area * effectiveness * (
+                    1.0 if arr_class == 3 else risk
+                )
                 for layer_id, density in densities.items():
-                    totals[layer_id] += area * float(density[position])
+                    pixel_value = float(density[position])
+                    totals[layer_id] += area * pixel_value
+                    totals[("effective_area", layer_id)] += (
+                        area * effectiveness * pixel_value
+                    )
+                    totals[("net_bau", layer_id)] += (
+                        area
+                        * effectiveness
+                        * (1.0 if arr_class == 3 else risk)
+                        * pixel_value
+                    )
                 running_cost[0] += area * cost
                 remaining -= area
             if remaining <= tolerance:
@@ -3299,6 +3544,14 @@ def build_allocation_arrays(
                 if (area := measured[pair][None]) > 0
             )
         layer_id = goal["_value_layer_id"]
+        counting = goal.get("counting", "treated_area")
+        if counting in ("effective_area", "net_bau", "net_improvement_vs_bau"):
+            measure_key = "effective_area" if counting == "effective_area" else "net_bau"
+            return sum(
+                measured[pair][(measure_key, layer_id)]
+                for pair in goal_multipliers[goal["id"]]
+                if pair in measured
+            )
         return sum(
             multiplier * measured[pair][layer_id] if pair in measured else 0.0
             for pair, multiplier in goal_multipliers[goal["id"]].items()
@@ -3509,6 +3762,8 @@ def write_allocation(
     geotransform: tuple,
     projection: str,
     value_layers: Optional[Mapping[str, np.ndarray]] = None,
+    intervention_effectiveness: Optional[Mapping[str, np.ndarray]] = None,
+    risk_values: Optional[np.ndarray] = None,
     arr_nodata: int = -32768,
     stratum_demands: Optional[Mapping[tuple[int, str], float]] = None,
     compact_fill: Optional[str] = None,
@@ -3526,6 +3781,8 @@ def write_allocation(
         result,
         interventions,
         value_layers=value_layers,
+        intervention_effectiveness=intervention_effectiveness,
+        risk_values=risk_values,
         arr_nodata=arr_nodata,
         stratum_demands=stratum_demands,
         compact_fill=compact_fill,
@@ -3576,6 +3833,7 @@ def optimize_allocation(
     goal_regions: Optional[Sequence[Mapping[str, Any]]] = None,
     risk_values: Optional[np.ndarray] = None,
     intervention_costs: Optional[Mapping[str, np.ndarray]] = None,
+    intervention_effectiveness: Optional[Mapping[str, np.ndarray]] = None,
     settings: Optional[Any] = None,
     arr_nodata: int = -32768,
     land_type_nodata: Optional[int] = None,
@@ -3696,11 +3954,21 @@ def optimize_allocation(
         intervention_id: np.asarray(costs, dtype=np.float64)
         for intervention_id, costs in (intervention_costs or {}).items()
     }
+    intervention_effectiveness = {
+        intervention_id: np.asarray(values, dtype=np.float64)
+        for intervention_id, values in (intervention_effectiveness or {}).items()
+    }
     intervention_ids = {row["id"] for row in scoped_interventions}
     unknown_costs = set(intervention_costs) - intervention_ids
     if unknown_costs:
         raise ValueError(
             f"Cost rasters reference unknown interventions: {sorted(unknown_costs)}"
+        )
+    unknown_effectiveness = set(intervention_effectiveness) - intervention_ids
+    if unknown_effectiveness:
+        raise ValueError(
+            "Effectiveness rasters reference unknown interventions: "
+            f"{sorted(unknown_effectiveness)}"
         )
     risk_bins = setting_values.get(
         "risk_bins", setting_values.get("cost_risk_bins", DEFAULT_VALUE_BINS)
@@ -3714,6 +3982,7 @@ def optimize_allocation(
         goal_regions=scope_goal_regions,
         risk_values=risk_values,
         intervention_costs=intervention_costs,
+        intervention_effectiveness=intervention_effectiveness,
         target_cells=int(setting_values.get("planning_unit_target_cells", 500_000)),
         cell_size_km=setting_values.get("planning_unit_size_km"),
         arr_nodata=arr_nodata,
@@ -3730,6 +3999,11 @@ def optimize_allocation(
             row["id"]: row.get("cost_classes") or DEFAULT_VALUE_BINS
             for row in scoped_interventions
             if row["id"] in intervention_costs
+        },
+        intervention_effectiveness_bins={
+            row["id"]: row.get("effectiveness_classes") or DEFAULT_VALUE_BINS
+            for row in scoped_interventions
+            if row["id"] in intervention_effectiveness
         },
     )
     if progress_callback:
@@ -3880,6 +4154,8 @@ def optimize_allocation(
         geotransform=geotransform,
         projection=projection,
         value_layers=used_value_layers,
+        intervention_effectiveness=intervention_effectiveness,
+        risk_values=risk_values,
         arr_nodata=arr_nodata,
         stratum_demands=stratum_demands,
         compact_fill=None if not compactness else adjacency_mode,

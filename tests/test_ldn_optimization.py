@@ -430,6 +430,94 @@ def test_missing_intervention_cost_excludes_only_that_intervention():
     assert eligible_area == {"restore": 12.0, "other": 16.0}
 
 
+def test_effectiveness_raster_guides_effective_area_and_reports_written_effect():
+    arr = np.full((1, 4), 3, dtype=np.int16)
+    areas = np.ones(arr.shape, dtype=np.float64)
+    effectiveness = np.array([[0.4, 0.41, 0.8, 1.0]], dtype=np.float64)
+    intervention = _intervention()
+    goal = _goal(amount=0.41, counting="effective_area")
+    units = build_planning_units(
+        arr,
+        areas,
+        intervention_effectiveness={"restore": effectiveness},
+        intervention_effectiveness_bins={"restore": 2},
+        target_cells=1,
+    )
+    model = build_model(units.strata, [intervention], [goal])
+    result = solve_model(model)
+    _classes, intervention_ids, _share, summary = build_allocation_arrays(
+        arr,
+        np.ones(arr.shape, dtype=np.int32),
+        areas,
+        units,
+        model,
+        result,
+        [intervention],
+        intervention_effectiveness={"restore": effectiveness},
+    )
+    allocated = intervention_ids == 1
+    assert np.flatnonzero(allocated).tolist() == [3]
+    assert summary["goals"][0]["achieved"] == pytest.approx(1.0)
+
+
+def test_effectiveness_raster_nodata_and_range_validation():
+    arr = np.full((1, 3), 3, dtype=np.int16)
+    effectiveness = np.array([[0.2, np.nan, 0.8]])
+    units = build_planning_units(
+        arr,
+        np.ones(arr.shape),
+        intervention_effectiveness={"restore": effectiveness},
+        target_cells=1,
+    )
+    model = build_model(units.strata, [_intervention()], [_goal(amount=1)])
+    eligible_area = sum(
+        group["area_km2"]
+        for variable in model.variable_records
+        if variable["intervention_id"] == "restore"
+        for group in [model.group_records[variable["group_index"]]]
+    )
+    assert eligible_area == pytest.approx(2)
+    with pytest.raises(ValueError, match="between zero and one"):
+        build_planning_units(
+            arr,
+            np.ones(arr.shape),
+            intervention_effectiveness={"restore": np.array([[0.2, 1.2, 0.8]])},
+        )
+
+
+def test_effectiveness_raster_is_combined_with_risk_for_net_bau_goals():
+    arr = np.full((1, 4), 1, dtype=np.int16)
+    areas = np.ones(arr.shape, dtype=np.float64)
+    risk = np.array([[0.1, 0.2, 0.8, 1.0]])
+    effectiveness = np.array([[0.1, 0.2, 0.8, 1.0]])
+    intervention = {**_intervention(), "arr_classes": [1]}
+    goal = _goal(amount=0.9, counting="net_bau")
+    units = build_planning_units(
+        arr,
+        areas,
+        risk_values=risk,
+        risk_bins=4,
+        intervention_effectiveness={"restore": effectiveness},
+        intervention_effectiveness_bins={"restore": 4},
+        target_cells=1,
+    )
+    model = build_model(units.strata, [intervention], [goal])
+    result = solve_model(model)
+    _classes, intervention_ids, _share, summary = build_allocation_arrays(
+        arr,
+        np.ones(arr.shape, dtype=np.int32),
+        areas,
+        units,
+        model,
+        result,
+        [intervention],
+        intervention_effectiveness={"restore": effectiveness},
+        risk_values=risk,
+    )
+    assert np.flatnonzero(intervention_ids == 1).tolist() == [3]
+    assert summary["goals"][0]["achieved"] == pytest.approx(1.0)
+
+
 def test_exclusion_mask_unions_regions_and_land_cover_classes():
     regions = {"park": np.array([[True, False, False, False]])}
     land_cover = np.array([[10, 20, 30, 20]])
