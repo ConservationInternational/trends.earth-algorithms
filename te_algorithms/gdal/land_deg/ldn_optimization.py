@@ -99,7 +99,9 @@ def _as_mapping(value: Any) -> dict:
         return dict(value)
     if hasattr(value, "dump"):
         return value.dump()
-    raise TypeError("Interventions and goals must be mappings or schema objects.")
+    raise TypeError(
+        "Interventions, targets and objectives must be mappings or schema objects."
+    )
 
 
 def compile_scope_masks(
@@ -335,9 +337,7 @@ def build_planning_units(
         for layer_id in value_layers
     }
     cost_bins = {
-        intervention_id: intervention_cost_bins.get(
-            intervention_id, DEFAULT_VALUE_BINS
-        )
+        intervention_id: intervention_cost_bins.get(intervention_id, DEFAULT_VALUE_BINS)
         for intervention_id in intervention_costs
     }
     effectiveness_bins = {
@@ -390,8 +390,7 @@ def build_planning_units(
             )
     for intervention_id, effectiveness in intervention_effectiveness.items():
         if np.any(
-            np.isfinite(effectiveness)
-            & ((effectiveness < 0) | (effectiveness > 1))
+            np.isfinite(effectiveness) & ((effectiveness < 0) | (effectiveness > 1))
         ):
             raise ValueError(
                 f"Effectiveness raster values for intervention {intervention_id!r} "
@@ -656,7 +655,9 @@ def build_planning_units(
                     for intervention_id in has_effectiveness
                 },
                 "effectiveness_codes": {
-                    intervention_id: int(effectiveness_class_codes[intervention_id][idx])
+                    intervention_id: int(
+                        effectiveness_class_codes[intervention_id][idx]
+                    )
                     for intervention_id in has_effectiveness
                 },
                 "effectiveness_unavailable": tuple(
@@ -672,8 +673,7 @@ def build_planning_units(
                     if intervention_id in effectiveness_risk_means
                 },
                 "value_codes": tuple(
-                    int(code)
-                    for code in key[7 + len(effectiveness_ids) :]
+                    int(code) for code in key[7 + len(effectiveness_ids) :]
                 ),
                 "values": {
                     layer_id: float(totals[idx])
@@ -695,6 +695,12 @@ def build_planning_units(
         valid_area,
     )
     return dataclasses.replace(empty, strata=strata, stratum_ids=stratum_ids)
+
+
+def _goal_label(goal: Mapping[str, Any]) -> str:
+    """User-facing name of a goal row, e.g. "Target 'Forest cover'"."""
+    kind = "Objective" if goal.get("direction") in OBJECTIVE_DIRECTIONS else "Target"
+    return f"{kind} {goal.get('name') or goal['id']!r}"
 
 
 def _eligible_for_goal(group: Mapping[str, Any], goal: Mapping[str, Any]) -> bool:
@@ -732,9 +738,7 @@ def _goal_multiplier(
     raster_effectiveness = float(
         (group.get("intervention_effectiveness") or {}).get(intervention_id, 1.0)
     )
-    effectiveness = (
-        float(intervention.get("effectiveness", 1.0)) * raster_effectiveness
-    )
+    effectiveness = float(intervention.get("effectiveness", 1.0)) * raster_effectiveness
     if counting == "effective_area":
         return effectiveness
     if counting in ("net_bau", "net_improvement_vs_bau"):
@@ -743,7 +747,8 @@ def _goal_multiplier(
         risk = group.get("risk")
         if risk is None:
             raise ValueError(
-                f"Net-vs-BAU goal {goal['id']!r} requires bounded risk data."
+                f"{_goal_label(goal)} uses net-vs-BAU accounting, which requires bounded "
+                "risk data."
             )
         if not 0 <= float(risk) <= 1:
             raise ValueError("Loss-risk assumptions must be between zero and one.")
@@ -751,12 +756,11 @@ def _goal_multiplier(
             group.get("intervention_effectiveness_risk") or {}
         ).get(intervention_id)
         if raster_effectiveness_risk is not None:
-            return (
-                float(intervention.get("effectiveness", 1.0))
-                * float(raster_effectiveness_risk)
+            return float(intervention.get("effectiveness", 1.0)) * float(
+                raster_effectiveness_risk
             )
         return effectiveness * float(risk)
-    raise ValueError(f"Unsupported goal counting mode: {counting!r}.")
+    raise ValueError(f"Unsupported accounting method: {counting!r}.")
 
 
 def _outcome_response(
@@ -863,7 +867,7 @@ def build_model(
         raise ValueError("Intervention IDs must be unique.")
     goal_ids = [row["id"] for row in goal_rows]
     if len(set(goal_ids)) != len(goal_ids):
-        raise ValueError("Goal IDs must be unique.")
+        raise ValueError("Target and objective IDs must be unique.")
 
     grouped: dict[tuple, dict[str, Any]] = {}
     for source_index, raw in enumerate(strata):
@@ -923,9 +927,7 @@ def build_model(
         }
         record["intervention_effectiveness_risk"] = {
             intervention_id: total / area
-            for intervention_id, total in record.pop(
-                "_effectiveness_risk_area"
-            ).items()
+            for intervention_id, total in record.pop("_effectiveness_risk_area").items()
         }
 
     variables: list[dict[str, Any]] = []
@@ -941,9 +943,7 @@ def build_model(
                     "group_index": group_index,
                     "intervention_id": intervention["id"],
                     "cost": float(intervention.get("relative_cost_per_km2", 1.0))
-                    * float(
-                        group["intervention_costs"].get(intervention["id"], 1.0)
-                    ),
+                    * float(group["intervention_costs"].get(intervention["id"], 1.0)),
                 }
             )
     if not variables:
@@ -965,21 +965,21 @@ def build_model(
         unknown = ids - set(intervention_by_id)
         if unknown:
             raise ValueError(
-                f"Goal {goal['id']!r} references unknown interventions: {unknown}"
+                f"{_goal_label(goal)} references unknown interventions: {unknown}"
             )
         direction = goal.get("direction", "at_least")
         if direction not in ("at_least", "at_most", *OBJECTIVE_DIRECTIONS):
-            raise ValueError(f"Unsupported goal direction: {direction!r}.")
+            raise ValueError(f"Unsupported direction: {direction!r}.")
         layer_id = goal.get("value_layer_id") or None
         outcome_id = goal.get("outcome_id") or None
         if layer_id and outcome_id:
             raise ValueError(
-                f"Goal {goal['id']!r} cannot use both a value layer and an outcome."
+                f"{_goal_label(goal)} cannot use both a value layer and an outcome."
             )
         unit = goal.get("unit", "km2")
         if outcome_id is not None:
             if unit not in ("outcome", "percent_outcome"):
-                raise ValueError(f"Outcome goal {goal['id']!r} needs an outcome unit.")
+                raise ValueError(f"{_goal_label(goal)} needs an outcome unit.")
             missing_responses = [
                 intervention_id
                 for intervention_id in ids
@@ -990,7 +990,7 @@ def build_model(
             ]
             if missing_responses:
                 raise ValueError(
-                    f"Goal {goal['id']!r} has no {outcome_id!r} response for "
+                    f"{_goal_label(goal)} has no {outcome_id!r} response for "
                     f"interventions: {sorted(missing_responses)}."
                 )
             response_units = {
@@ -1008,18 +1008,18 @@ def build_model(
             }
             if not response_units:
                 raise ValueError(
-                    f"Goal {goal['id']!r} has no intervention response for "
+                    f"{_goal_label(goal)} has no intervention response for "
                     f"{outcome_id!r}."
                 )
             if len(response_units) != 1 or len(response_periods) != 1:
                 raise ValueError(
-                    f"Goal {goal['id']!r} combines outcome responses with "
+                    f"{_goal_label(goal)} combines outcome responses with "
                     "different units or reporting periods."
                 )
             if goal.get("counting", "treated_area") != "treated_area":
                 raise ValueError(
                     "Outcome responses are specified per treated hectare and "
-                    "require treated-area counting."
+                    "require the treated-area accounting method."
                 )
             outcome_unit = next(iter(response_units))
             outcome_period = next(iter(response_periods))
@@ -1037,7 +1037,7 @@ def build_model(
                 "percent_value",
             )
         ):
-            raise ValueError(f"Goal {goal['id']!r} needs a value layer for {unit!r}.")
+            raise ValueError(f"{_goal_label(goal)} needs a value layer for {unit!r}.")
         matched_group_ids = {
             idx
             for idx, group in enumerate(group_records)
@@ -1050,7 +1050,7 @@ def build_model(
             or direction in OBJECTIVE_DIRECTIONS
         ):
             raise ValueError(
-                f"Goal {goal.get('name', goal['id'])!r} has no eligible area left "
+                f"{_goal_label(goal)} has no eligible area left "
                 "after exclusions and value-layer nodata."
             )
         coefficients: dict[int, float] = {}
@@ -1105,7 +1105,7 @@ def build_model(
         denominator_area = None
         denominator_value = None
         if goal.get("amount") is None:
-            raise ValueError(f"Goal {goal['id']!r} needs an amount.")
+            raise ValueError(f"{_goal_label(goal)} needs an amount.")
         amount = float(goal["amount"])
         if unit == "ha":
             target = amount / 100.0
@@ -1148,14 +1148,14 @@ def build_model(
             denominator_value = outcome_capacity
             if outcome_capacity <= 0:
                 raise ValueError(
-                    f"Outcome goal {goal['id']!r} has no positive response "
+                    f"{_goal_label(goal)} has no positive response "
                     "capacity for its selected interventions."
                 )
             target = amount / 100.0 * outcome_capacity
         elif unit == "custom":
             ha_per_unit = goal.get("hectares_per_unit")
             if ha_per_unit is None or ha_per_unit < 0:
-                raise ValueError(f"Custom goal {goal['id']!r} needs hectares_per_unit.")
+                raise ValueError(f"{_goal_label(goal)} needs hectares_per_unit.")
             target = amount * float(ha_per_unit) / 100.0
         elif unit == "value":
             target = amount
@@ -1166,7 +1166,7 @@ def build_model(
             )
             target = amount / 100.0 * denominator_value
         else:
-            raise ValueError(f"Unsupported goal unit: {unit!r}.")
+            raise ValueError(f"Unsupported unit: {unit!r}.")
         capacity = 0.0
         for idx in matched_group_ids:
             group = group_records[idx]
@@ -1223,7 +1223,7 @@ def build_model(
 
     if objective == "max_benefit" and not objective_goals:
         raise ValueError(
-            "Maximize benefit needs at least one goal that maximizes or minimizes."
+            "Most benefit needs at least one objective that maximizes or minimizes."
         )
 
     n_x = len(variables)
@@ -1727,7 +1727,7 @@ def compactness_skipped_warning(compactness_report: Mapping[str, Any]) -> str:
             (
                 "Intervention areas were grouped with a faster approximate method "
                 "instead, so they may be more scattered than an exact solve would "
-                "produce. Goals, budgets and limits are still met."
+                "produce. Targets, budgets and limits are still met."
             ),
         )
         if part
@@ -1947,9 +1947,7 @@ def _ranking_keys(
         else:
             factor = goal["_sign"]
         ranking.append(
-            [
-                (goal["_value_layer_id"], factor, by_pair, goal.get("counting"))
-            ]
+            [(goal["_value_layer_id"], factor, by_pair, goal.get("counting"))]
         )
     if model.combination == "weighted":
         ranking = [[term for terms in ranking for term in terms]] if ranking else []
@@ -1967,9 +1965,7 @@ def _ranking_keys(
             ): float(multiplier)
             for v, multiplier in goal["_multipliers"].items()
         }
-        ranking.append(
-            [(goal["_value_layer_id"], 1.0, by_pair, goal.get("counting"))]
-        )
+        ranking.append([(goal["_value_layer_id"], 1.0, by_pair, goal.get("counting"))])
     return ranking
 
 
@@ -2298,7 +2294,9 @@ def improve_compactness(
     if not 0 <= outer_edge_factor <= 1:
         raise ValueError("outer_edge_factor must be between zero and one.")
     if not 0 <= max_loss_percent <= 50:
-        raise ValueError("compactness maximum loss must be between zero and 50 percent.")
+        raise ValueError(
+            "compactness maximum loss must be between zero and 50 percent."
+        )
     if strength is not None and (not math.isfinite(strength) or strength < 0):
         raise ValueError("compactness strength must be non-negative.")
     if not math.isfinite(max_loss_percent):
@@ -2566,7 +2564,9 @@ def improve_compactness(
             primary = np.asarray(model.cost, dtype=np.float64)
         else:
             if primary_stage is None:
-                raise RuntimeError("The maximized compactness objective has no LP stage.")
+                raise RuntimeError(
+                    "The maximized compactness objective has no LP stage."
+                )
             primary = -np.asarray(primary_stage["vector"], dtype=np.float64)
         primary_value = float(primary[:n_lp] @ values[:n_lp])
         primary_scale = max(abs(primary_value), 1e-12)
@@ -2692,14 +2692,14 @@ def improve_compactness(
         candidate_solutions: dict[str, np.ndarray] = {}
         run_started = time.monotonic()
 
-        def solve_anchor(name, objective_vector, solve_matrix, solve_lower, solve_upper, start):
+        def solve_anchor(
+            name, objective_vector, solve_matrix, solve_lower, solve_upper, start
+        ):
             elapsed = time.monotonic() - run_started
             budget_left = None if time_limit is None else max(0.0, time_limit - elapsed)
             planned_solves_left = max(1, 3 - len(solve_records))
             allocation = (
-                None
-                if budget_left is None
-                else budget_left / planned_solves_left
+                None if budget_left is None else budget_left / planned_solves_left
             )
             milp_started = time.monotonic()
             if killed_callback and killed_callback():
@@ -2786,9 +2786,7 @@ def improve_compactness(
             calibrated_strength = 0.0
             strength_source = "degenerate_free_compactness"
         else:
-            calibrated_strength = (
-                anchor_b_loss / (boundary_gain / boundary_zero)
-            )
+            calibrated_strength = anchor_b_loss / (boundary_gain / boundary_zero)
             strength_source = "auto"
         balance_multiplier = (
             1.0
@@ -2848,19 +2846,24 @@ def improve_compactness(
                 fallback_totals[variable_index] += area
                 fallback_strata[stratum_id] += area
             fallback_full_count = sum(
-                fallback_strata.get(stratum_id, 0.0)
-                >= stratum_areas[stratum_id] - 1e-9
+                fallback_strata.get(stratum_id, 0.0) >= stratum_areas[stratum_id] - 1e-9
                 for stratum_id in range(n_strata)
                 if fallback_strata.get(stratum_id, 0.0) > _AREA_TOL
             )
             fallback_score = (
-                primary_sign * float(primary[:x_count] @ fallback_totals) / primary_scale
+                primary_sign
+                * float(primary[:x_count] @ fallback_totals)
+                / primary_scale
                 + applied_strength
                 * _model_boundary(chosen, records, adjacency, perimeter, adjacency_mode)
                 / boundary_zero
                 + 1e-7 * fallback_full_count
             )
-            best_solution = min(ranked_solutions, key=lambda item: item[2]) if ranked_solutions else None
+            best_solution = (
+                min(ranked_solutions, key=lambda item: item[2])
+                if ranked_solutions
+                else None
+            )
             chosen_solution = (
                 best_solution[1]
                 if best_solution is not None
@@ -2873,7 +2876,9 @@ def improve_compactness(
         report["milp_rows"] = matrix.shape[0]
         last_solver_stage = solve_records.get(
             "balanced",
-            solve_records.get("anchor_compact", solve_records.get("anchor_optimal", {})),
+            solve_records.get(
+                "anchor_compact", solve_records.get("anchor_optimal", {})
+            ),
         )
         report["milp_status"] = last_solver_stage.get("status", "not_run")
         report["milp_gap"] = last_solver_stage.get("gap")
@@ -2993,14 +2998,11 @@ def improve_compactness(
                 0.0,
                 primary_sign * (folded_value - primary_value) / primary_scale,
             )
-            if (
-                folded_loss <= loss_cap + tolerance(loss_cap)
-                and _model_boundary(
-                    folded, records, adjacency, perimeter, adjacency_mode
-                )
-                <= _model_boundary(chosen, records, adjacency, perimeter, adjacency_mode)
-                + tolerance(chosen_boundary)
-            ):
+            if folded_loss <= loss_cap + tolerance(loss_cap) and _model_boundary(
+                folded, records, adjacency, perimeter, adjacency_mode
+            ) <= _model_boundary(
+                chosen, records, adjacency, perimeter, adjacency_mode
+            ) + tolerance(chosen_boundary):
                 chosen = folded
             report["method"] = "milp"
             report["reason"] = "Calibrated boundary-penalty optimization completed."
@@ -3405,7 +3407,10 @@ def build_allocation_arrays(
                         pixel_effectiveness = effectiveness_values[intervention_id][
                             positions
                         ]
-                        if counting == "effective_area" or int(stratum["arr_class"]) == 3:
+                        if (
+                            counting == "effective_area"
+                            or int(stratum["arr_class"]) == 3
+                        ):
                             mean_effectiveness = float(
                                 (stratum.get("intervention_effectiveness") or {}).get(
                                     intervention_id, 0.0
@@ -3421,8 +3426,7 @@ def build_allocation_arrays(
                             )
                             mean_effectiveness_risk = float(
                                 (
-                                    stratum.get("intervention_effectiveness_risk")
-                                    or {}
+                                    stratum.get("intervention_effectiveness_risk") or {}
                                 ).get(intervention_id, 0.0)
                             )
                             if mean_effectiveness_risk > 0:
@@ -3485,8 +3489,8 @@ def build_allocation_arrays(
                     else 0.0
                 )
                 totals[("effective_area", None)] += area * effectiveness
-                totals[("net_bau", None)] += area * effectiveness * (
-                    1.0 if arr_class == 3 else risk
+                totals[("net_bau", None)] += (
+                    area * effectiveness * (1.0 if arr_class == 3 else risk)
                 )
                 for layer_id, density in densities.items():
                     pixel_value = float(density[position])
@@ -3546,7 +3550,9 @@ def build_allocation_arrays(
         layer_id = goal["_value_layer_id"]
         counting = goal.get("counting", "treated_area")
         if counting in ("effective_area", "net_bau", "net_improvement_vs_bau"):
-            measure_key = "effective_area" if counting == "effective_area" else "net_bau"
+            measure_key = (
+                "effective_area" if counting == "effective_area" else "net_bau"
+            )
             return sum(
                 measured[pair][(measure_key, layer_id)]
                 for pair in goal_multipliers[goal["id"]]
@@ -3901,7 +3907,7 @@ def optimize_allocation(
     unknown_layers = referenced_layers - set(value_layers or {})
     if unknown_layers:
         raise ValueError(
-            f"Goals reference value layers that were not supplied: "
+            "Targets or objectives reference value layers that were not supplied: "
             f"{sorted(unknown_layers)}"
         )
     unknown_bin_layers = set(value_layer_bins or {}) - set(value_layers or {})
@@ -4114,9 +4120,7 @@ def optimize_allocation(
         if remaining is None:
             remaining = compactness_budget
         else:
-            remaining = (
-                min(remaining, compactness_budget)
-            )
+            remaining = min(remaining, compactness_budget)
         compact = improve_compactness(
             planning_units,
             pixel_areas_km2,

@@ -655,9 +655,7 @@ def save_ldn_planning_excel(
                         else "reduced benefit"
                     )
                     loss = compactness.get("primary_loss_percent")
-                    boundary_reduction = compactness.get(
-                        "boundary_reduction_percent"
-                    )
+                    boundary_reduction = compactness.get("boundary_reduction_percent")
                     if loss is not None and boundary_reduction is not None:
                         ws.append(
                             [
@@ -684,9 +682,9 @@ def save_ldn_planning_excel(
         ws.append([])
         ws.append(
             [
-                "Goal",
+                "Target or objective",
                 "Measure",
-                "Counting",
+                "Accounting",
                 "Applies to",
                 "Direction",
                 "Target",
@@ -726,7 +724,12 @@ def save_ldn_planning_excel(
         overlaps = allocation.get("goal_overlaps") or []
         if overlaps:
             ws.append([])
-            ws.append(["Shared allocation across goals", "Allocated area (km²)"])
+            ws.append(
+                [
+                    "Shared allocation across targets and objectives",
+                    "Allocated area (km²)",
+                ]
+            )
             for overlap in overlaps:
                 ws.append(
                     [

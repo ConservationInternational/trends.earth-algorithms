@@ -147,7 +147,7 @@ def test_budget_mode_without_objective_goals_minimizes_cost_after_shortfall():
 
 
 def test_max_benefit_requires_an_objective_goal_and_warns_without_a_cap():
-    with pytest.raises(ValueError, match="at least one goal that maximizes"):
+    with pytest.raises(ValueError, match="at least one objective that maximizes"):
         build_model(
             _value_strata(), [_intervention()], [_goal()], objective="max_benefit"
         )
