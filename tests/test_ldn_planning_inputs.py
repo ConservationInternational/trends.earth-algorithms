@@ -14,11 +14,9 @@ from osgeo import gdal, ogr, osr
 
 from te_algorithms.common.checksum import file_checksum
 from te_algorithms.gdal import util
-from te_algorithms.gdal.land_deg import (
-    ldn_planning,
-    ldn_planning_inputs as inputs,
-    ldn_planning_report as report,
-)
+from te_algorithms.gdal.land_deg import ldn_planning
+from te_algorithms.gdal.land_deg import ldn_planning_inputs as inputs
+from te_algorithms.gdal.land_deg import ldn_planning_report as report
 
 
 def test_effectiveness_and_polygon_validation():
