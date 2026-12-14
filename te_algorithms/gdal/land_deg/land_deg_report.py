@@ -674,14 +674,6 @@ def _write_productivity_sheet(
     xl.maybe_add_image_to_sheet("trends_earth_logo_bl_300width.png", sheet)
 
 
-def _add_header_cell(sheet, row, col, value):
-    cell = sheet.cell(row=row, column=col)
-    cell.value = value
-    cell.alignment = Alignment(horizontal="center", wrap_text=True)
-    cell.border = xl.thin_border
-    cell.font = Font(bold=True)
-
-
 def _write_soc_sheet(
     sheet,
     st: models.SummaryTableLD,
@@ -695,52 +687,40 @@ def _write_soc_sheet(
         c.get_name() for c in lc_trans_matrix.legend.key if c.code not in excluded_codes
     ]
 
-    if len(classes) > 6:
-        # SOC stock change table by default only has room for 6 classes. So need to
-        # add more columns/rows if there are more than 6 land cover classes
-        sheet.insert_rows(16 + 1, len(classes) - 6)
-        n_new_rows_per_table = len(classes) - 6
-    else:
-        n_new_rows_per_table = 0
+    first_data_row = 16
+    total_row = first_data_row + len(classes)
+    extra_rows = len(classes) - 6
+    if extra_rows:
+        # openpyxl does not move the merged note when resizing the table.
+        sheet.unmerge_cells("A24:I24")
+        if extra_rows > 0:
+            sheet.insert_rows(22, extra_rows)
+        else:
+            sheet.delete_rows(total_row, -extra_rows)
+        sheet.merge_cells(f"A{total_row + 2}:I{total_row + 2}")
 
     xl.write_col_to_sheet(sheet, _get_summary_array(st.soc_summary["non_water"]), 6, 6)
 
-    if len(classes) > 6:
-        # SOC stock change by land cover table by default only has room for 6
-        # classes. So need to add more columns if there are more than 6 land
-        # cover classes. More rows will be added in the setup_crosstab_by_lc
-        # function. Add the extra columns now so that the tables at the top of
-        # the sheet don't get messed up.
-        sheet.insert_cols(8, len(classes) - 6)
-
-    first_data_row = 16
-    last_data_row = first_data_row + len(classes) - 1
-    if st.soc_by_lc_annual_totals != []:
-        xl.write_col_to_sheet(
-            sheet,
-            _get_totals_by_lc_class_as_array(
-                st.soc_by_lc_annual_totals[0],
-                lc_trans_matrix,
-                excluded_codes=excluded_codes,
-            ),
-            7,
-            first_data_row,
-            border=True,
-            number_format="#,##0",
+    if st.soc_by_lc_annual_totals:
+        initial_soc = _get_totals_by_lc_class_as_array(
+            st.soc_by_lc_annual_totals[0],
+            lc_trans_matrix,
+            excluded_codes=excluded_codes,
         )
-        # Now write target
-        xl.write_col_to_sheet(
-            sheet,
-            _get_totals_by_lc_class_as_array(
-                st.soc_by_lc_annual_totals[-1],
-                lc_trans_matrix,
-                excluded_codes=excluded_codes,
-            ),
-            8,
-            first_data_row,
-            border=True,
-            number_format="#,##0",
+        final_soc = _get_totals_by_lc_class_as_array(
+            st.soc_by_lc_annual_totals[-1],
+            lc_trans_matrix,
+            excluded_codes=excluded_codes,
         )
+        xl.write_col_to_sheet(
+            sheet, initial_soc, 7, first_data_row, border=True, number_format="#,##0"
+        )
+        xl.write_col_to_sheet(
+            sheet, final_soc - initial_soc, 8, first_data_row, border=True
+        )
+    else:
+        for row in range(first_data_row, total_row):
+            sheet[f"H{row}"].value = None
 
     xl.write_col_to_sheet(
         sheet, classes, 2, first_data_row, header=True, border=True, wrap=True
@@ -762,44 +742,41 @@ def _write_soc_sheet(
             sheet, lc_final_no_water, 6, 16, border=True, number_format="#,##0"
         )
 
-    # Add initial/final SOC in tonnes/ha
-    for row in sheet.iter_rows(
-        min_row=first_data_row, max_row=last_data_row, min_col=3, max_col=4
-    ):
-        for cell in row:
-            cell.value = (
-                f"={cell.offset(column=4).column_letter}{cell.row}/"
-                + f"({cell.offset(column=2).column_letter}{cell.row}*100)"
-            )
-            cell.alignment = Alignment(horizontal="center")
-            cell.border = xl.thin_border
-            cell.number_format = "#,##0.00"
+    rows = range(first_data_row, total_row)
+    xl.write_col_to_sheet(
+        sheet,
+        [f'=IF(E{r}=0,"",G{r}/(E{r}*100))' for r in rows],
+        3,
+        first_data_row,
+        border=True,
+    )
+    xl.write_col_to_sheet(
+        sheet,
+        [f'=IF(F{r}=0,"",(G{r}+H{r})/(F{r}*100))' for r in rows],
+        4,
+        first_data_row,
+        border=True,
+    )
+    xl.write_col_to_sheet(
+        sheet,
+        [f'=IF(G{r}=0,"",H{r}/G{r})' for r in rows],
+        9,
+        first_data_row,
+        border=True,
+        number_format="0%",
+    )
 
-    _add_header_cell(sheet, first_data_row - 1, 8, "Final soil organic carbon (tonnes)")
-
-    for row in sheet.iter_rows(
-        min_row=last_data_row + 1, max_row=last_data_row + 1, min_col=5, max_col=8
-    ):
-        for cell in row:
-            cell.value = (
-                f"=sum({cell.column_letter}{first_data_row}"
-                + f":{cell.column_letter}{last_data_row})"
-            )
-            cell.font = Font(italic=True)
-            cell.alignment = Alignment(horizontal="center")
-            cell.number_format = "#,##0.00"
+    for col in "EFGH":
+        cell = sheet[f"{col}{total_row}"]
+        cell.value = (
+            f"=SUM({col}{first_data_row}:{col}{total_row - 1})" if classes else 0
+        )
+        cell.font = Font(italic=True)
+        cell.alignment = Alignment(horizontal="center")
+        cell.number_format = "#,##0.00"
 
     # Set value for cell showing percent change in SOC
-    sheet["G11"].value = (
-        f"=(H{22 + n_new_rows_per_table} - G{22 + n_new_rows_per_table})"
-        f"/G{22 + n_new_rows_per_table}"
-    )
-
-    # Merge note row at end of table
-    note_row = 34 + n_new_rows_per_table * 2
-    sheet.merge_cells(
-        start_row=note_row, start_column=1, end_row=note_row, end_column=10
-    )
+    sheet["G11"].value = f'=IF(G{total_row}=0,"",H{total_row}/G{total_row})'
 
     xl.maybe_add_image_to_sheet("trends_earth_logo_bl_300width.png", sheet)
 

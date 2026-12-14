@@ -60,6 +60,43 @@ def _create_lc_class(code, name_short):
     return land_cover.LCClass(code=code, name_short=name_short, name_long=name_short)
 
 
+@pytest.mark.parametrize("count", [2, 6, 8])
+def test_soc_sheet_stock_change(count):
+    from pathlib import Path
+
+    from openpyxl import load_workbook
+
+    from te_algorithms.gdal.land_deg import land_deg_report
+
+    template = (
+        Path(land_deg_report.__file__).parents[2] / "data/summary_table_ld_sdg.xlsx"
+    )
+    sheet = load_workbook(template)["Soil organic carbon"]
+    headers = [cell.value for cell in sheet[15]]
+    matrix = Mock()
+    matrix.legend.key = [_create_lc_class(i, str(i)) for i in range(1, count + 2)]
+    matrix.legend.class_index.side_effect = lambda c: c.code
+    nesting = Mock(nesting={7: [count + 1]})
+    st = Mock(
+        soc_summary={"non_water": {}},
+        soc_by_lc_annual_totals=[{1: 100, 2: 200}, {1: 130, 2: 150, count + 1: 999}],
+        lc_annual_totals=[{1: 1, 2: 2}, {1: 2, 2: 1}],
+    )
+
+    land_deg_report._write_soc_sheet(sheet, st, matrix, nesting)
+
+    assert [cell.value for cell in sheet[15]] == headers
+    assert sheet["G16"].value == 100
+    assert sheet["H16"].value == 30
+    assert sheet["H17"].value == -50
+    assert sheet["D16"].value == '=IF(F16=0,"",(G16+H16)/(F16*100))'
+    last = 15 + count
+    assert sheet[f"I{last}"].value == f'=IF(G{last}=0,"",H{last}/G{last})'
+    total = last + 1
+    assert sheet[f"H{total}"].value == f"=SUM(H16:H{last})"
+    assert sheet["G11"].value == f'=IF(G{total}=0,"",H{total}/G{total})'
+
+
 def _create_lc_transition_matrix(key, lc_classes, transitions=None):
     """Create a land cover transition matrix using te_schemas."""
     # NOTE: Simplified version - missing classes LCTransition, ProductivityStatus, SOCStatus
