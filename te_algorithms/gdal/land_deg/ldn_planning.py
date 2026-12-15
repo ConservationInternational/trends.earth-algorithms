@@ -1909,10 +1909,10 @@ def apply_allocation_scenario(
 # ---------------------------------------------------------------------------
 
 
-def _single_geojson_checksum(path, checksums):
+def _single_file_checksum(path, checksums, extensions):
     if (
         not isinstance(path, str)
-        or not path.lower().endswith(".geojson")
+        or not path.lower().endswith(extensions)
         or not isinstance(checksums, dict)
         or len(checksums) != 1
     ):
@@ -1945,7 +1945,6 @@ def validate_plan_comparison_inputs(params):
             "Scenario comparison requires recorded input checksums in both jobs."
         )
     for key in (
-        "arr_layer_path",
         "arr_band_index",
         "status_baseline_path",
         "status_baseline_band_index",
@@ -1964,7 +1963,24 @@ def validate_plan_comparison_inputs(params):
         if old.get(key) != params.get(key):
             raise ValueError(f"Scenario comparison requires the same inputs: {key}")
 
-    matched_boundaries = set()
+    matched_files = set()
+    arr_key = "arr_layer_path"
+    if old.get(arr_key) != params.get(arr_key):
+        extensions = (".tif", ".tiff")
+        old_digest = _single_file_checksum(
+            old.get(arr_key), old_checksums.get(arr_key), extensions
+        )
+        digest = _single_file_checksum(
+            params.get(arr_key), checksums.get(arr_key), extensions
+        )
+        if old_digest is None or digest is None or old_digest != digest:
+            raise ValueError(
+                "Scenario comparison requires the same ARR classification "
+                "(arr_layer_path). Select the classification used by the completed "
+                "plan, or rerun that plan with the current classification."
+            )
+        matched_files.add(arr_key)
+
     for key in ("jurisdictions_path", "admin_jurisdictions_path"):
         path, old_path = params.get(key), old.get(key)
         boundary_checksums = checksums.get(key)
@@ -1981,8 +1997,10 @@ def validate_plan_comparison_inputs(params):
                     f"in both jobs: {key}"
                 )
         if old_path != path:
-            old_digest = _single_geojson_checksum(old_path, old_boundary_checksums)
-            digest = _single_geojson_checksum(path, boundary_checksums)
+            old_digest = _single_file_checksum(
+                old_path, old_boundary_checksums, (".geojson",)
+            )
+            digest = _single_file_checksum(path, boundary_checksums, (".geojson",))
             if old_digest is None or digest is None:
                 raise ValueError(f"Scenario comparison requires the same inputs: {key}")
             matches = old_digest == digest
@@ -1995,13 +2013,11 @@ def validate_plan_comparison_inputs(params):
                 "Scenario comparison requires matching jurisdiction boundary "
                 f"checksums: {key}"
             )
-        matched_boundaries.add(key)
+        matched_files.add(key)
 
     mismatches = [
         key
-        for key in sorted(
-            (old_checksums.keys() | checksums.keys()) - matched_boundaries
-        )
+        for key in sorted((old_checksums.keys() | checksums.keys()) - matched_files)
         if not checksums_match(
             {key: old_checksums[key]} if key in old_checksums else {},
             {key: checksums[key]} if key in checksums else {},

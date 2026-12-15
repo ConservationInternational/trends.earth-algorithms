@@ -164,6 +164,46 @@ def test_saved_plan_comparison_requires_matching_provenance():
             ldn_planning.compare_plans(dict(params, **{key: value}), projection)
 
 
+def test_saved_plan_comparison_accepts_identical_arr_at_a_new_path(tmp_path):
+    old_path = tmp_path / "old_arr.tif"
+    new_path = tmp_path / "new_arr.tif"
+    for path in (old_path, new_path):
+        dataset = gdal.GetDriverByName("GTiff").Create(
+            str(path), 2, 2, 2, gdal.GDT_Int16
+        )
+        dataset.GetRasterBand(1).Fill(3)
+        dataset = None
+
+    old = {
+        "arr_layer_path": str(old_path),
+        "arr_band_index": 1,
+        "input_checksums": {"arr_layer_path": util.dataset_checksums(old_path)},
+    }
+    params = {
+        **old,
+        "arr_layer_path": str(new_path),
+        "input_checksums": {"arr_layer_path": util.dataset_checksums(new_path)},
+        "comparison": {"parameters": old},
+    }
+    old_path.unlink()
+    ldn_planning.validate_plan_comparison_inputs(params)
+
+    with pytest.raises(ValueError, match="arr_band_index"):
+        ldn_planning.validate_plan_comparison_inputs(dict(params, arr_band_index=2))
+
+    unverified = copy.deepcopy(params)
+    unverified["input_checksums"]["arr_layer_path"][str(new_path) + ".msk"] = "a" * 64
+    with pytest.raises(ValueError, match="arr_layer_path"):
+        ldn_planning.validate_plan_comparison_inputs(unverified)
+
+    dataset = gdal.Open(str(new_path), gdal.GA_Update)
+    dataset.GetRasterBand(1).Fill(1)
+    dataset = None
+    params["input_checksums"]["arr_layer_path"] = util.dataset_checksums(new_path)
+    with pytest.raises(ValueError, match="arr_layer_path"):
+        ldn_planning.validate_plan_comparison_inputs(params)
+
+
 def test_saved_plan_comparison_uses_geojson_jurisdiction_checksums(tmp_path):
     boundary = {
         "type": "FeatureCollection",
