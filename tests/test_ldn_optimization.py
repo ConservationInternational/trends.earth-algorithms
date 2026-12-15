@@ -1,3 +1,5 @@
+import json
+
 import numpy as np
 import pytest
 
@@ -15,6 +17,7 @@ from te_algorithms.gdal.land_deg.ldn_optimization import (
     quantize,
     solve_model,
 )
+from te_algorithms.gdal.land_deg.ldn_planning_report import save_ldn_planning_json
 
 
 def _intervention():
@@ -1012,6 +1015,48 @@ def test_compactness_uses_preset_when_calibration_anchor_times_out(monkeypatch):
         "anchor_compact",
         "balanced",
     }
+
+
+@pytest.mark.parametrize(
+    ("solver_gap", "reported_gap"), [(float("inf"), None), (0.25, 0.25)]
+)
+def test_compactness_reports_json_safe_gap(
+    monkeypatch, tmp_path, solver_gap, reported_gap
+):
+    arr = np.full((2, 2), 3, dtype=np.int16)
+    units, areas, model, result, interventions = _solved(arr, [_goal(amount=2)])
+
+    def time_limited_milp(
+        objective,
+        integrality,
+        lower,
+        upper,
+        matrix,
+        row_lower,
+        row_upper,
+        backend,
+        time_limit,
+        threads,
+        warm_start,
+        killed_callback,
+        mip_rel_gap,
+    ):
+        return "feasible_limit", warm_start.copy(), solver_gap
+
+    monkeypatch.setattr(optimization, "_solve_milp", time_limited_milp)
+    compact = improve_compactness(
+        units, areas, model, result, interventions, time_limit=10
+    )
+    path = tmp_path / "plan.json"
+    save_ldn_planning_json(
+        path,
+        optimization_summary={"compactness": compact.report},
+        extra_data={"input_checksums": {}},
+    )
+    report = json.loads(path.read_text(encoding="utf-8"))["optimization"]["compactness"]
+    assert report["milp_status"] == "feasible_limit"
+    assert report["milp_gap"] == reported_gap
+    assert report["solver_stages"]["anchor_optimal"]["gap"] == reported_gap
 
 
 def test_greedy_fallback_is_deterministic_with_one_partial_unit_per_group():

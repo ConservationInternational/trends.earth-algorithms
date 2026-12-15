@@ -2284,6 +2284,7 @@ def improve_compactness(
     primary objective is traded against boundary length, with a maximum-loss cap.
     A greedy region-growing allocation and the tie-rule allocation provide a
     fallback and warm start. The MILP stops at ``time_limit`` or its fixed gap.
+    The report uses ``None`` for unavailable or non-finite relative gaps.
     """
     from scipy.sparse import coo_matrix, csr_matrix, hstack, vstack
 
@@ -2724,7 +2725,7 @@ def improve_compactness(
                 )
             solve_records[name] = {
                 "status": status,
-                "gap": gap,
+                "gap": gap if gap is not None and math.isfinite(gap) else None,
                 "seconds": time.monotonic() - milp_started,
             }
             if solution is not None:
