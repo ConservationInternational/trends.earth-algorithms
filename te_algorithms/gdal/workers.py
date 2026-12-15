@@ -229,10 +229,8 @@ def _cut_tiles_multiprocess(n_cpus, params, parallel_backend="process"):
     failed_tiles = []
 
     if parallel_backend == "thread":
-        from concurrent.futures import ThreadPoolExecutor
-
         try:
-            with ThreadPoolExecutor(max_workers=n_cpus) as executor:
+            with util.ContextThreadPoolExecutor(max_workers=n_cpus) as executor:
                 for i, result in enumerate(executor.map(cut_tile, params)):
                     if result is None:
                         logger.error(

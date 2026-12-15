@@ -645,7 +645,7 @@ def summarise_land_degradation(
             )
         ]
 
-        with concurrent.futures.ThreadPoolExecutor(
+        with util.ContextThreadPoolExecutor(
             max_workers=len(ldn_job.params["periods"])
         ) as executor:
             futures = {
@@ -1754,13 +1754,13 @@ def _summarize_tile_indexed(indexed_input):
 def _aoi_process_with_progress(
     inputs, n_cpus, parallel_backend, work_counter, killed_callback
 ):
-    from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+    from concurrent.futures import FIRST_COMPLETED, wait
 
     indexed_inputs = list(enumerate(inputs))
     outputs = [None] * len(inputs)
 
     if parallel_backend == "thread":
-        with ThreadPoolExecutor(max_workers=n_cpus) as executor:
+        with util.ContextThreadPoolExecutor(max_workers=n_cpus) as executor:
             future_indices = {
                 executor.submit(_summarize_tile, item): index
                 for index, item in indexed_inputs
@@ -1838,8 +1838,6 @@ def _aoi_process_multiprocess(
 
     # Thread backend: use ThreadPoolExecutor (requires nogil numba functions)
     if parallel_backend == "thread":
-        from concurrent.futures import ThreadPoolExecutor
-
         total_tiles = len(inputs)
         logger.info(
             f"Processing {total_tiles} tiles with {n_cpus} {worker_type} "
@@ -1848,7 +1846,7 @@ def _aoi_process_multiprocess(
         summary_tables = []
         out_files = []
 
-        with ThreadPoolExecutor(max_workers=n_cpus) as executor:
+        with util.ContextThreadPoolExecutor(max_workers=n_cpus) as executor:
             for n, output in enumerate(executor.map(_summarize_tile, inputs)):
                 completed_tiles = n + 1
                 if (

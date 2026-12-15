@@ -1018,9 +1018,9 @@ def _aoi_process_multiprocess(
     completed = 0
 
     if parallel_backend == "thread":
-        from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+        from concurrent.futures import FIRST_COMPLETED, wait
 
-        with ThreadPoolExecutor(max_workers=n_cpus) as executor:
+        with util.ContextThreadPoolExecutor(max_workers=n_cpus) as executor:
             futures = {
                 executor.submit(_summarize_tile, item): index
                 for index, item in indexed_inputs

@@ -427,9 +427,11 @@ def compute_status_summary(
         indexed_regions = list(enumerate(region_data))
         results = [None] * len(region_data)
         if parallel_backend == "thread":
-            from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+            from concurrent.futures import FIRST_COMPLETED, wait
 
-            with ThreadPoolExecutor(max_workers=min(n_cpus, len(wkt_aois))) as executor:
+            with util.ContextThreadPoolExecutor(
+                max_workers=min(n_cpus, len(wkt_aois))
+            ) as executor:
                 futures = {
                     executor.submit(
                         _process_status_region_indexed, indexed_region

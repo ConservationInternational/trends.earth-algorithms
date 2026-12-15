@@ -1,3 +1,4 @@
+import contextvars
 import json
 import logging
 import math
@@ -5,6 +6,7 @@ import os
 import pathlib
 import shutil
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from typing import List, Optional
 from xml.sax.saxutils import escape
 
@@ -32,6 +34,18 @@ gdal.UseExceptions()
 MAX_DISCOVERED_CATEGORIES = 60
 STATS_SAMPLE_PIXELS = 512
 VECTOR_STATS_FEATURE_LIMIT = 10000
+
+
+class ContextThreadPoolExecutor(ThreadPoolExecutor):
+    """ThreadPoolExecutor that runs each task in a copy of the submitter's context.
+
+    Worker threads do not inherit ``contextvars`` by default, so callers that
+    attach per-job state (for example, routing log records to a job's log
+    file) would lose it inside the pool.
+    """
+
+    def submit(self, fn, /, *args, **kwargs):
+        return super().submit(contextvars.copy_context().run, fn, *args, **kwargs)
 
 
 def geojson_bounds(geojson: dict) -> tuple[float, float, float, float]:

@@ -393,12 +393,12 @@ def _cb_process_multiprocess(
 ):
     """Dispatch counterbalancing tiles to a multiprocessing pool."""
     if work_counter is not None:
-        from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+        from concurrent.futures import FIRST_COMPLETED, wait
 
         indexed_inputs = list(enumerate(inputs))
         outputs = [None] * len(inputs)
         if parallel_backend == "thread":
-            with ThreadPoolExecutor(max_workers=n_cpus) as executor:
+            with util.ContextThreadPoolExecutor(max_workers=n_cpus) as executor:
                 future_indices = {
                     executor.submit(_summarize_counterbalancing_tile, item): index
                     for index, item in indexed_inputs
@@ -486,9 +486,7 @@ def _cb_process_multiprocess(
     )
 
     if parallel_backend == "thread":
-        from concurrent.futures import ThreadPoolExecutor
-
-        with ThreadPoolExecutor(max_workers=n_cpus) as executor:
+        with util.ContextThreadPoolExecutor(max_workers=n_cpus) as executor:
             summary_tables = []
             gl_out_files = []
             lt_out_files = []
