@@ -74,19 +74,56 @@ def _is_pam_sidecar(filename) -> bool:
     return str(filename).lower().endswith(".aux.xml")
 
 
+def _vrt_checksum(filename) -> str:
+    """Return a digest of a VRT's definition, ignoring cached statistics.
+
+    A VRT has no ``.aux.xml``: GDAL rewrites the VRT itself, reformatted and
+    with statistics and histograms, after QGIS displays it. Hashing GDAL's
+    serialization without those elements keeps the digest stable.
+    """
+    import hashlib
+    import xml.etree.ElementTree as ET
+
+    from defusedxml.ElementTree import fromstring
+
+    dataset = gdal.OpenEx(str(filename), gdal.OF_RASTER)
+    root = fromstring(dataset.GetMetadata("xml:VRT")[0])
+    dataset = None
+    for parent in root.iter():
+        for child in list(parent):
+            if child.tag == "Histograms":
+                parent.remove(child)
+            elif child.tag == "Metadata" and not child.get("domain"):
+                for item in list(child):
+                    if item.get("key", "").startswith("STATISTICS_"):
+                        child.remove(item)
+                if not len(child):
+                    parent.remove(child)
+    canonical = ET.canonicalize(ET.tostring(root, encoding="unicode"), strip_text=True)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _input_file_checksum(filename) -> str:
+    if str(filename).lower().endswith(".vrt"):
+        return _vrt_checksum(filename)
+    return file_checksum(filename)
+
+
 def dataset_checksums(path):
     """Return SHA-256 digests keyed by the dataset's GDAL-reported local paths.
 
-    GDAL ``.aux.xml`` sidecars are excluded: GDAL and QGIS rewrite them with
-    cached statistics and histograms when a layer is merely displayed.
+    Statistics that GDAL and QGIS cache when a layer is merely displayed are
+    ignored: ``.aux.xml`` sidecars are excluded, and VRTs, which store them
+    inline, are hashed without them.
     """
     dataset = gdal.OpenEx(str(path), gdal.OF_RASTER | gdal.OF_VECTOR)
     if dataset is None:
         raise ValueError(f"Cannot open spatial input: {path}")
     files = [name for name in dataset.GetFileList() or [] if not _is_pam_sidecar(name)]
+    dataset = None
     if not files:
         raise ValueError(f"Spatial input has no reproducible local files: {path}")
-    return {filename: file_checksum(filename) for filename in sorted(files)}
+    return {filename: _input_file_checksum(filename) for filename in sorted(files)}
 
 
 def _without_pam_sidecars(value):

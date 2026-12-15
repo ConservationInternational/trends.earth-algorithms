@@ -102,6 +102,36 @@ def test_checksums_ignore_statistics_sidecars_written_by_display(tmp_path):
     assert not util.checksums_match(legacy, util.dataset_checksums(raster))
 
 
+def test_checksums_ignore_statistics_gdal_writes_into_vrts(tmp_path):
+    raster = tmp_path / "status.tif"
+    vrt = tmp_path / "status.vrt"
+    ds = gdal.GetDriverByName("GTiff").Create(str(raster), 2, 2, 2, gdal.GDT_Int16)
+    ds.SetGeoTransform((0, 1, 0, 2, 0, -1))
+    ds.SetProjection("EPSG:4326")
+    ds.GetRasterBand(1).WriteArray(np.array([[1, 2], [3, 4]], dtype=np.int16))
+    ds = None
+    util.combine_all_bands_into_vrt([raster], vrt, band_names=["status", "other"])
+    original = util.dataset_checksums(vrt)
+    original_text = vrt.read_text()
+    # VRTs have no .aux.xml; GDAL rewrites the VRT itself with the statistics
+    # and histograms QGIS computes for display.
+    ds = gdal.Open(str(vrt))
+    band = ds.GetRasterBand(1)
+    band.ComputeStatistics(True)
+    band.GetDefaultHistogram(force=True)
+    ds = band = None
+    assert vrt.read_text() != original_text
+    assert "STATISTICS_" in vrt.read_text()
+
+    assert util.dataset_checksums(vrt) == original
+    vrt.write_text(
+        vrt.read_text().replace(
+            "<SourceBand>1</SourceBand>", "<SourceBand>2</SourceBand>", 1
+        )
+    )
+    assert util.dataset_checksums(vrt)[str(vrt)] != original[str(vrt)]
+
+
 def test_saved_plan_comparison_requires_matching_provenance():
     projection = dict(
         scenario_gains_km2=3,
