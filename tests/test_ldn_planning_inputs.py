@@ -182,6 +182,10 @@ def test_saved_plan_comparison_uses_geojson_jurisdiction_checksums(tmp_path):
     new_path = tmp_path / "new_admin_zones.geojson"
     for path in (old_path, new_path):
         path.write_text(json.dumps(boundary))
+    old_admin_path = tmp_path / "old_scope_admin_zones.geojson"
+    new_admin_path = tmp_path / "new_scope_admin_zones.geojson"
+    for path in (old_admin_path, new_admin_path):
+        path.write_text(json.dumps(boundary))
 
     projection = dict.fromkeys(
         (
@@ -196,17 +200,21 @@ def test_saved_plan_comparison_uses_geojson_jurisdiction_checksums(tmp_path):
     old = {
         "arr_layer_path": "arr.tif",
         "jurisdictions_path": str(old_path),
+        "admin_jurisdictions_path": str(old_admin_path),
         "input_checksums": {
             "arr_layer_path": {"arr.tif": "unchanged"},
             "jurisdictions_path": util.dataset_checksums(old_path),
+            "admin_jurisdictions_path": util.dataset_checksums(old_admin_path),
         },
     }
     params = {
         **old,
         "jurisdictions_path": str(new_path),
+        "admin_jurisdictions_path": str(new_admin_path),
         "input_checksums": {
             "arr_layer_path": {"arr.tif": "unchanged"},
             "jurisdictions_path": util.dataset_checksums(new_path),
+            "admin_jurisdictions_path": util.dataset_checksums(new_admin_path),
         },
         "comparison": {
             "job_id": "old",
@@ -217,10 +225,26 @@ def test_saved_plan_comparison_uses_geojson_jurisdiction_checksums(tmp_path):
     }
     original = copy.deepcopy(params)
     old_path.unlink()
+    old_admin_path.unlink()
     assert ldn_planning.compare_plans(params, projection)["previous_job_id"] == "old"
     assert params == original
 
+    identical = copy.deepcopy(params)
+    identical["admin_jurisdictions_path"] = str(new_path)
+    identical["input_checksums"]["admin_jurisdictions_path"] = util.dataset_checksums(
+        new_path
+    )
+    assert ldn_planning.compare_plans(identical, projection)
+
     boundary["features"][0]["properties"]["shapeName"] = "Changed"
+    new_admin_path.write_text(json.dumps(boundary))
+    changed_admin = copy.deepcopy(params)
+    changed_admin["input_checksums"]["admin_jurisdictions_path"] = (
+        util.dataset_checksums(new_admin_path)
+    )
+    with pytest.raises(ValueError, match="admin_jurisdictions_path"):
+        ldn_planning.compare_plans(changed_admin, projection)
+
     new_path.write_text(json.dumps(boundary))
     changed = copy.deepcopy(params)
     changed["input_checksums"]["jurisdictions_path"] = util.dataset_checksums(new_path)
@@ -276,7 +300,7 @@ def test_saved_plan_comparison_uses_geojson_jurisdiction_checksums(tmp_path):
 
     changed_arr = copy.deepcopy(params)
     changed_arr["input_checksums"]["arr_layer_path"]["arr.tif"] = "changed"
-    with pytest.raises(ValueError, match="input_checksums"):
+    with pytest.raises(ValueError, match=r"input_checksums.*arr_layer_path"):
         ldn_planning.compare_plans(changed_arr, projection)
 
     missing = copy.deepcopy(params)

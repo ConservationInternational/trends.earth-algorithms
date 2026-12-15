@@ -1927,14 +1927,11 @@ def _single_geojson_checksum(path, checksums):
     return checksum.lower()
 
 
-def compare_plans(params, projection):
-    """Compare a plan projection with a saved plan using input provenance."""
+def validate_plan_comparison_inputs(params):
+    """Raise if a requested saved-plan comparison has incompatible inputs."""
     previous = params.get("comparison")
     if not previous:
-        return None
-    prior_projection = previous.get("projection")
-    if projection is None or prior_projection is None:
-        raise ValueError("Both scenarios need BAU projections for comparison.")
+        return
     old = previous["parameters"]
     checksums = params.get("input_checksums")
     old_checksums = old.get("input_checksums")
@@ -1967,53 +1964,65 @@ def compare_plans(params, projection):
         if old.get(key) != params.get(key):
             raise ValueError(f"Scenario comparison requires the same inputs: {key}")
 
-    path = params.get("jurisdictions_path")
-    old_path = old.get("jurisdictions_path")
-    jurisdiction_checksums = checksums.get("jurisdictions_path")
-    old_jurisdiction_checksums = old_checksums.get("jurisdictions_path")
-    for boundary_path, boundary_checksums in (
-        (path, jurisdiction_checksums),
-        (old_path, old_jurisdiction_checksums),
-    ):
-        if boundary_path and (
-            not isinstance(boundary_checksums, dict)
-            or not boundary_checksums.get(boundary_path)
+    matched_boundaries = set()
+    for key in ("jurisdictions_path", "admin_jurisdictions_path"):
+        path, old_path = params.get(key), old.get(key)
+        boundary_checksums = checksums.get(key)
+        old_boundary_checksums = old_checksums.get(key)
+        for boundary_path, recorded in (
+            (path, boundary_checksums),
+            (old_path, old_boundary_checksums),
         ):
+            if boundary_path and (
+                not isinstance(recorded, dict) or not recorded.get(boundary_path)
+            ):
+                raise ValueError(
+                    "Scenario comparison requires recorded jurisdiction checksums "
+                    f"in both jobs: {key}"
+                )
+        if old_path != path:
+            old_digest = _single_geojson_checksum(old_path, old_boundary_checksums)
+            digest = _single_geojson_checksum(path, boundary_checksums)
+            if old_digest is None or digest is None:
+                raise ValueError(f"Scenario comparison requires the same inputs: {key}")
+            matches = old_digest == digest
+        elif path:
+            matches = checksums_match(old_boundary_checksums, boundary_checksums)
+        else:
+            continue
+        if not matches:
             raise ValueError(
-                "Scenario comparison requires recorded jurisdiction checksums "
-                "in both jobs."
+                "Scenario comparison requires matching jurisdiction boundary "
+                f"checksums: {key}"
             )
-    if old_path != path:
-        old_checksum = _single_geojson_checksum(old_path, old_jurisdiction_checksums)
-        checksum = _single_geojson_checksum(path, jurisdiction_checksums)
-        if old_checksum is None or checksum is None:
-            raise ValueError(
-                "Scenario comparison requires the same inputs: jurisdictions_path"
-            )
-        if old_checksum != checksum:
-            raise ValueError(
-                "Scenario comparison requires matching jurisdiction boundary checksums."
-            )
-        old_checksums = {
-            key: value
-            for key, value in old_checksums.items()
-            if key != "jurisdictions_path"
-        }
-        checksums = {
-            key: value
-            for key, value in checksums.items()
-            if key != "jurisdictions_path"
-        }
-    elif path and not checksums_match(
-        old_jurisdiction_checksums, jurisdiction_checksums
-    ):
-        raise ValueError(
-            "Scenario comparison requires matching jurisdiction boundary checksums."
+        matched_boundaries.add(key)
+
+    mismatches = [
+        key
+        for key in sorted(
+            (old_checksums.keys() | checksums.keys()) - matched_boundaries
         )
-    if not checksums_match(old_checksums, checksums):
-        raise ValueError(
-            "Scenario comparison requires the same inputs: input_checksums"
+        if not checksums_match(
+            {key: old_checksums[key]} if key in old_checksums else {},
+            {key: checksums[key]} if key in checksums else {},
         )
+    ]
+    if mismatches:
+        raise ValueError(
+            "Scenario comparison requires the same inputs: input_checksums "
+            f"({', '.join(mismatches)})"
+        )
+
+
+def compare_plans(params, projection):
+    """Compare a plan projection with a saved plan using input provenance."""
+    previous = params.get("comparison")
+    if not previous:
+        return None
+    prior_projection = previous.get("projection")
+    if projection is None or prior_projection is None:
+        raise ValueError("Both scenarios need BAU projections for comparison.")
+    validate_plan_comparison_inputs(params)
 
     rows = []
     for key in (

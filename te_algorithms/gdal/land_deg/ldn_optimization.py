@@ -1713,7 +1713,9 @@ ADJACENCY_MODES = ("same_intervention", "any_intervention")
 DEFAULT_COMPACTNESS_TIME_LIMIT = 180
 DEFAULT_COMPACTNESS_MIP_GAP = 0.02
 DEFAULT_COMPACTNESS_STRENGTH = 1.0
-DEFAULT_COMPACTNESS_MAX_CANDIDATES = 3_000_000
+# HiGHS presolve can exceed the solver time limit on large models. Each
+# candidate adds several columns and constraints before adjacency is counted.
+DEFAULT_COMPACTNESS_MAX_CANDIDATES = 100_000
 
 
 def compactness_skipped_warning(compactness_report: Mapping[str, Any]) -> str:
@@ -2691,12 +2693,10 @@ def improve_compactness(
         selection_objective[f_base:z_base] += 1e-7 * boundary_zero
         solve_records: dict[str, dict[str, Any]] = {}
         candidate_solutions: dict[str, np.ndarray] = {}
-        run_started = time.monotonic()
-
         def solve_anchor(
             name, objective_vector, solve_matrix, solve_lower, solve_upper, start
         ):
-            elapsed = time.monotonic() - run_started
+            elapsed = time.monotonic() - started
             budget_left = None if time_limit is None else max(0.0, time_limit - elapsed)
             planned_solves_left = max(1, 3 - len(solve_records))
             allocation = (
@@ -2708,6 +2708,15 @@ def improve_compactness(
             elif allocation is not None and allocation <= 0:
                 status, solution, gap = "time_limit", None, None
             else:
+                logger.info(
+                    "Compactness solve %s: %s using %,d candidates "
+                    "(%,d rows, %.0f s solver limit)",
+                    name,
+                    report["candidate_set"],
+                    len(pairs),
+                    solve_matrix.shape[0],
+                    allocation if allocation is not None else math.inf,
+                )
                 status, solution, gap = _solve_milp(
                     objective_vector,
                     integrality,
@@ -2944,7 +2953,7 @@ def improve_compactness(
                 polish_seconds = (
                     None
                     if time_limit is None
-                    else max(0.0, time_limit - (time.monotonic() - run_started))
+                    else max(0.0, time_limit - (time.monotonic() - started))
                 )
                 if polish_seconds is not None and polish_seconds <= 0:
                     polish_status.append("time_limit")
@@ -4147,6 +4156,8 @@ def optimize_allocation(
             report["warnings"].append(compactness_skipped_warning(compact.report))
     if killed_callback and killed_callback():
         raise RuntimeError("Optimization cancelled before allocation writing.")
+    if progress_callback:
+        progress_callback(90.0)
     allocation_report = write_allocation(
         output_path=output_path,
         arr=arr,
