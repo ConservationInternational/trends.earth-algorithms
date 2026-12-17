@@ -269,6 +269,29 @@ def test_planning_units_split_region_signatures_and_conserve_area():
     )
 
 
+def test_parallel_planning_unit_quantization_matches_serial():
+    arr = np.full((8, 8), 3, dtype=np.int16)
+    areas = np.ones(arr.shape, dtype=np.float64)
+    values = np.arange(arr.size, dtype=np.float64).reshape(arr.shape)
+    risk = values / (arr.size - 1)
+    effectiveness = 1.0 - risk
+    inputs = {
+        "arr": arr,
+        "pixel_areas_km2": areas,
+        "value_layers": {"a": values, "b": values**2},
+        "risk_values": risk,
+        "intervention_effectiveness": {"restore": effectiveness},
+        "target_cells": 8,
+    }
+
+    serial = build_planning_units(**inputs, worker_threads=1)
+    parallel = build_planning_units(**inputs, worker_threads=3)
+
+    np.testing.assert_array_equal(serial.unit_ids, parallel.unit_ids)
+    np.testing.assert_array_equal(serial.stratum_ids, parallel.stratum_ids)
+    assert serial.strata == parallel.strata
+
+
 def test_value_bins_keep_exact_totals_and_split_distinct_values():
     rng = np.random.default_rng(3)
     arr = np.full((20, 20), 3, dtype=np.int16)
@@ -424,7 +447,10 @@ def test_missing_intervention_cost_excludes_only_that_intervention():
     model = build_model(
         units.strata,
         [_intervention(), other],
-        [_goal(amount=1), _goal(amount=1, id="other-target", intervention_ids=["other"])],
+        [
+            _goal(amount=1),
+            _goal(amount=1, id="other-target", intervention_ids=["other"]),
+        ],
     )
     eligible_area = {"restore": 0.0, "other": 0.0}
     for variable in model.variable_records:
@@ -844,6 +870,41 @@ def test_compactness_prefers_block_at_equal_cost():
     assert patches["boundary_km"] == pytest.approx(8)
 
 
+def test_greedy_compactness_skips_exact_milp(monkeypatch):
+    arr = np.full((4, 4), 3, dtype=np.int16)
+    units, areas, model, result, interventions = _solved(arr, [_goal(amount=4)])
+
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("Greedy mode must not construct or solve the MILP.")
+
+    monkeypatch.setattr(optimization, "_solve_milp", fail_if_called)
+    compact = improve_compactness(
+        units, areas, model, result, interventions, mode="greedy"
+    )
+
+    assert compact.report["strategy"] == "greedy"
+    assert compact.report["exact_solve_skipped"] is True
+    assert compact.report["reason"] == "Fast greedy compactness was selected."
+    assert sum(compact.stratum_demands.values()) == pytest.approx(4)
+
+
+def test_auto_compactness_uses_greedy_above_candidate_threshold(monkeypatch):
+    arr = np.full((4, 4), 3, dtype=np.int16)
+    units, areas, model, result, interventions = _solved(arr, [_goal(amount=4)])
+
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("The exact MILP should be skipped above the auto limit.")
+
+    monkeypatch.setattr(optimization, "DEFAULT_AUTO_COMPACTNESS_MAX_CANDIDATES", 1)
+    monkeypatch.setattr(optimization, "_solve_milp", fail_if_called)
+    compact = improve_compactness(units, areas, model, result, interventions)
+
+    assert compact.report["strategy"] == "auto"
+    assert compact.report["exact_solve_skipped"] is True
+    assert "Automatic mode uses the greedy allocation" in compact.report["reason"]
+    assert sum(compact.stratum_demands.values()) == pytest.approx(4)
+
+
 def test_compactness_never_selects_untreated_units_or_splits_many():
     # Four 2x2 units of 4 km²: 6 km² must be one full unit plus one partial unit,
     # never three partial units or a selected unit with no treatment.
@@ -880,17 +941,13 @@ def test_compactness_balances_benefit_and_boundary_with_correct_direction():
         units, areas, model, result, interventions, balance="compact"
     )
     assert efficient.report["strength"] > 0
-    assert compact.report["strength"] == pytest.approx(
-        4 * efficient.report["strength"]
-    )
+    assert compact.report["strength"] == pytest.approx(4 * efficient.report["strength"])
     assert compact.report["model_boundary_km"]["selected"] <= (
         efficient.report["model_boundary_km"]["selected"] + 1e-8
     )
     assert compact.report["primary_loss_percent"] <= 10.0 + 1e-8
     assert compact.report["primary_objective"] == "benefit"
-    assert compact.report["primary_final"] <= (
-        compact.report["primary_optimum"] + 1e-8
-    )
+    assert compact.report["primary_final"] <= (compact.report["primary_optimum"] + 1e-8)
     assert compact.report["primary_final"] == pytest.approx(0.95, abs=0.06)
 
 
@@ -993,6 +1050,7 @@ def test_compactness_uses_preset_when_calibration_anchor_times_out(monkeypatch):
         warm_start,
         killed_callback,
         mip_rel_gap,
+        timings=None,
     ):
         calls.append(warm_start)
         if len(calls) == 1:
@@ -1040,6 +1098,7 @@ def test_compactness_reports_json_safe_gap(
         warm_start,
         killed_callback,
         mip_rel_gap,
+        timings=None,
     ):
         return "feasible_limit", warm_start.copy(), solver_gap
 
@@ -1176,7 +1235,18 @@ def test_optimize_allocation_reports_compactness_and_patches(tmp_path):
     assert path is not None
     assert report["compactness"]["mode"] == "balanced"
     assert report["settings"]["planning_unit_target_cells"] == 10**9
-    assert report["settings"]["compactness_max_candidates"] == 3_000_000
+    assert report["settings"]["compactness_max_candidates"] == 100_000
+    assert report["settings"]["compactness_mode"] == "auto"
+    assert report["runtime_seconds"]["planning_units"] >= 0
+    assert report["runtime_seconds"]["lp_model"] >= 0
+    assert report["runtime_seconds"]["lp_solve"] >= 0
+    assert report["runtime_seconds"]["compactness"] >= 0
+    assert (
+        report["memory_bytes"]["lp_numeric_arrays"]
+        >= report["memory_bytes"]["lp_constraint_matrix"]
+    )
+    assert report["compactness"]["timings_seconds"]["milp_model_build"] >= 0
+    assert "milp_solver_seconds" in report["compactness"]
     assert report["compactness"]["exact_solve_skipped"] is False
     assert not any("compactness" in w.lower() for w in report["warnings"])
     patches = report["allocation"]["patches"]["by_intervention"]["restore"]

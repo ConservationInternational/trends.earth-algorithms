@@ -1040,5 +1040,46 @@ def test_scenario_raster_separates_not_eligible_from_nodata(tmp_path):
     assert scenario.GetRasterBand(1).GetNoDataValue() == -32768
 
 
+def test_scenario_loss_estimate_uses_selected_risk_band(tmp_path):
+    geotransform = (0.0, 0.1, 0.0, 5.0, 0.0, -0.1)
+    arr_path = str(tmp_path / "arr.tif")
+    allocation_path = str(tmp_path / "allocation.tif")
+    risk_path = str(tmp_path / "risk.tif")
+    _write_grid(np.array([[2]], dtype=np.int16), arr_path, geotransform, 4326)
+    _write_allocation_grid(
+        [np.array([[2]], dtype=np.int32), np.array([[1]], dtype=np.int32)],
+        allocation_path,
+        geotransform,
+        4326,
+    )
+    driver = gdal.GetDriverByName("GTiff")
+    risk_ds = driver.Create(risk_path, 1, 1, 2, gdal.GDT_Float32)
+    risk_ds.SetGeoTransform(geotransform)
+    srs = osr.SpatialReference()
+    srs.ImportFromEPSG(4326)
+    risk_ds.SetProjection(srs.ExportToWkt())
+    for band_index, value in ((1, 0.1), (2, 0.9)):
+        band = risk_ds.GetRasterBand(band_index)
+        band.SetNoDataValue(-9999)
+        band.WriteArray(np.array([[value]], dtype=np.float32))
+    risk_ds = None
+
+    def avoided_losses(band_index):
+        summary, _ = ldn_planning.apply_allocation_scenario(
+            arr_path,
+            allocation_path,
+            [{"id": "reduce", "arr_classes": [2], "effectiveness": 0.5}],
+            output_path=str(tmp_path / f"scenario-{band_index}.tif"),
+            risk_path=risk_path,
+            risk_band_index=band_index,
+        )
+        return summary["risk_weighted_avoided_losses_km2"]
+
+    first_band = avoided_losses(1)
+    second_band = avoided_losses(2)
+    assert first_band > 0
+    assert second_band == pytest.approx(first_band * 9)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1525,22 +1525,48 @@ def _compute_bau_zones(
             rp_valid &= aoi_mask
         rp_is_deg = np.isin(rp_arr, list(rp_deg_set))
 
+    unique_zone_codes = np.unique(zone_ids)
+    baseline_group_index = np.searchsorted(unique_zone_codes, zone_ids[bl_valid])
+    total_by_zone = np.bincount(
+        baseline_group_index,
+        weights=pixel_areas[bl_valid],
+        minlength=len(unique_zone_codes),
+    )
+    degraded_baseline = bl_valid & bl_is_deg
+    degraded_baseline_group_index = np.searchsorted(
+        unique_zone_codes, zone_ids[degraded_baseline]
+    )
+    degraded_baseline_by_zone = np.bincount(
+        degraded_baseline_group_index,
+        weights=pixel_areas[degraded_baseline],
+        minlength=len(unique_zone_codes),
+    )
+    degraded_reporting_by_zone = None
+    if rp_arr is not None:
+        degraded_reporting = rp_valid & rp_is_deg
+        reporting_group_index = np.searchsorted(
+            unique_zone_codes, zone_ids[degraded_reporting]
+        )
+        degraded_reporting_by_zone = np.bincount(
+            reporting_group_index,
+            weights=pixel_areas[degraded_reporting],
+            minlength=len(unique_zone_codes),
+        )
+
     results = []
-    for code in np.unique(zone_ids):
+    for zone_index, code in enumerate(unique_zone_codes):
         if killed_callback and killed_callback():
             raise RuntimeError("BAU zone calculation cancelled.")
         code = int(code)
         if code == 0:
             continue
-        gmask = zone_ids == code
-        gbl_valid = gmask & bl_valid
-        total = float(np.sum(pixel_areas[gbl_valid]))
-        deg_bl = float(np.sum(pixel_areas[gbl_valid & bl_is_deg]))
-
-        deg_rp = None
-        if rp_arr is not None:
-            grp_valid = gmask & rp_valid
-            deg_rp = float(np.sum(pixel_areas[grp_valid & rp_is_deg]))
+        total = float(total_by_zone[zone_index])
+        deg_bl = float(degraded_baseline_by_zone[zone_index])
+        deg_rp = (
+            float(degraded_reporting_by_zone[zone_index])
+            if degraded_reporting_by_zone is not None
+            else None
+        )
         annual_change, bau_proj, shortfall = _bau_trajectory(
             deg_bl, deg_rp, year_initial, year_final, target_year
         )
@@ -1632,6 +1658,7 @@ def apply_allocation_scenario(
     killed_callback=None,
     aoi=None,
     optimization_report: Optional[Dict[str, Any]] = None,
+    risk_band_index: int = 1,
 ) -> Tuple[Dict[str, Any], str]:
     """Apply a solved allocation and summarize its expected scenario effects."""
     if output_path is None:
@@ -1789,7 +1816,7 @@ def apply_allocation_scenario(
     )
     risk_weighted_avoided = None
     if risk_path:
-        risk_ds, risk_band = _aligned_band(risk_path, 1, arr_ds)
+        risk_ds, risk_band = _aligned_band(risk_path, risk_band_index, arr_ds)
         risk = risk_band.ReadAsArray().astype(np.float64)
         risk_nodata = risk_band.GetNoDataValue()
         risk_valid = np.isfinite(risk) & (risk >= 0) & (risk <= 1)
@@ -1812,16 +1839,26 @@ def apply_allocation_scenario(
     else:
         land_types = np.ones((ysize, xsize), dtype=np.int16)
     land_labels = land_type_labels or {}
+    land_codes = np.unique(land_types[valid])
+    land_group_index = np.searchsorted(land_codes, land_types[valid])
+    land_gains = np.bincount(
+        land_group_index, weights=reverse_area[valid], minlength=len(land_codes)
+    )
+    land_reduce = np.bincount(
+        land_group_index, weights=reduce_area[valid], minlength=len(land_codes)
+    )
+    land_avoid = np.bincount(
+        land_group_index, weights=avoid_area[valid], minlength=len(land_codes)
+    )
     by_land_type = []
-    for code in np.unique(land_types[valid]):
-        mask = valid & (land_types == code)
+    for index, code in enumerate(land_codes):
         by_land_type.append(
             {
                 "code": int(code),
                 "name": land_labels.get(int(code), f"Land type {int(code)}"),
-                "gains_km2": float(np.sum(reverse_area[mask])),
-                "avoided_losses_reduce_km2": float(np.sum(reduce_area[mask])),
-                "avoided_losses_avoid_km2": float(np.sum(avoid_area[mask])),
+                "gains_km2": float(land_gains[index]),
+                "avoided_losses_reduce_km2": float(land_reduce[index]),
+                "avoided_losses_avoid_km2": float(land_avoid[index]),
             }
         )
     by_jurisdiction = []
@@ -1829,17 +1866,27 @@ def apply_allocation_scenario(
         gt, proj, xsize, ysize, zones_path=zones_path
     )
     if zone_ids is not None:
-        for code in np.unique(zone_ids[valid]):
+        zone_codes = np.unique(zone_ids[valid])
+        zone_group_index = np.searchsorted(zone_codes, zone_ids[valid])
+        zone_gains = np.bincount(
+            zone_group_index, weights=reverse_area[valid], minlength=len(zone_codes)
+        )
+        zone_reduce = np.bincount(
+            zone_group_index, weights=reduce_area[valid], minlength=len(zone_codes)
+        )
+        zone_avoid = np.bincount(
+            zone_group_index, weights=avoid_area[valid], minlength=len(zone_codes)
+        )
+        for index, code in enumerate(zone_codes):
             if int(code) == 0:
                 continue
-            mask = valid & (zone_ids == code)
             by_jurisdiction.append(
                 {
                     "code": int(code),
                     "name": id_to_name.get(int(code), str(code)),
-                    "gains_km2": float(np.sum(reverse_area[mask])),
-                    "avoided_losses_reduce_km2": float(np.sum(reduce_area[mask])),
-                    "avoided_losses_avoid_km2": float(np.sum(avoid_area[mask])),
+                    "gains_km2": float(zone_gains[index]),
+                    "avoided_losses_reduce_km2": float(zone_reduce[index]),
+                    "avoided_losses_avoid_km2": float(zone_avoid[index]),
                 }
             )
     summary = {

@@ -9,6 +9,7 @@ import logging
 import math
 import time
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
@@ -273,6 +274,7 @@ def build_planning_units(
     max_strata: int = DEFAULT_MAX_STRATA,
     intervention_cost_bins: Optional[Mapping[str, int]] = None,
     intervention_effectiveness_bins: Optional[Mapping[str, int]] = None,
+    worker_threads: int = 1,
 ) -> PlanningUnits:
     """Derive aligned grid units and class/land-type/value strata.
 
@@ -398,6 +400,12 @@ def build_planning_units(
             )
     if target_cells < 1:
         raise ValueError("target_cells must be at least one.")
+    if (
+        isinstance(worker_threads, bool)
+        or not isinstance(worker_threads, (int, np.integer))
+        or not 1 <= worker_threads <= 16
+    ):
+        raise ValueError("worker_threads must be between 1 and 16.")
     if np.any(~np.isfinite(pixel_areas_km2)) or np.any(pixel_areas_km2 < 0):
         raise ValueError("Pixel areas must be finite and non-negative.")
     land = np.ones(shape, dtype=np.int32) if land_types is None else land_types
@@ -490,10 +498,6 @@ def build_planning_units(
 
     # Integer region signatures are compact and decoded only for observed
     # strata; region membership itself was rasterized once by the caller.
-    if risk_values is None:
-        risk_codes = np.zeros(shape, dtype=np.int64)
-    else:
-        risk_codes, _ = quantize(risk_values, eligible, risk_bins)
     cost_ids = list(intervention_costs)
     # Bit i is set where intervention cost_ids[i] has no cost.
     cost_missing = np.zeros(shape, dtype=np.int64)
@@ -507,16 +511,38 @@ def build_planning_units(
         effectiveness_missing[
             ~np.isfinite(intervention_effectiveness[intervention_id])
         ] |= np.int64(1 << index)
-    value_codes = [
-        quantize(layer, eligible, layer_bins[layer_id])[0]
+    quantization_jobs = []
+    if risk_values is not None:
+        quantization_jobs.append(("risk", risk_values, eligible, risk_bins))
+    quantization_jobs.extend(
+        (("value", layer_id), layer, eligible, layer_bins[layer_id])
         for layer_id, layer in value_layers.items()
-    ]
-    effectiveness_codes = [
-        quantize(
+    )
+    quantization_jobs.extend(
+        (
+            ("effectiveness", intervention_id),
             intervention_effectiveness[intervention_id],
             eligible & np.isfinite(intervention_effectiveness[intervention_id]),
             effectiveness_bins[intervention_id],
-        )[0]
+        )
+        for intervention_id in effectiveness_ids
+    )
+
+    def run_quantization(job):
+        key, values, mask, bins = job
+        return key, quantize(values, mask, bins)[0]
+
+    if worker_threads > 1 and len(quantization_jobs) > 1:
+        with ThreadPoolExecutor(
+            max_workers=min(worker_threads, len(quantization_jobs))
+        ) as executor:
+            quantized = dict(executor.map(run_quantization, quantization_jobs))
+    else:
+        quantized = dict(map(run_quantization, quantization_jobs))
+    risk_codes = quantized.get("risk", np.zeros(shape, dtype=np.int64))
+    value_codes = [quantized[("value", layer_id)] for layer_id in value_layers]
+    effectiveness_codes = [
+        quantized[("effectiveness", intervention_id)]
         for intervention_id in effectiveness_ids
     ]
     group_keys = np.stack(
@@ -1375,12 +1401,12 @@ def _solve_lp(
     import highspy
     from scipy.sparse import csr_matrix
 
+    started = time.monotonic()
     highs = highspy.Highs()
     highs.setOptionValue("output_flag", False)
-    highs.setOptionValue("parallel", "on")
-    highs.setOptionValue("threads", int(threads))
-    if time_limit is not None:
-        highs.setOptionValue("time_limit", float(time_limit))
+    for option, value in (("parallel", "on"), ("threads", int(threads))):
+        if highs.setOptionValue(option, value) != highspy.HighsStatus.kOk:
+            raise RuntimeError(f"HiGHS rejected the {option} setting.")
     lp = highspy.HighsLp()
     lp.num_col_ = len(objective)
     lp.num_row_ = matrix.shape[0]
@@ -1408,6 +1434,12 @@ def _solve_lp(
     if killed_callback:
         highs.setCallback(interrupt_on_cancel, highs)
         highs.enableCallbacks()
+    if time_limit is not None:
+        remaining = max(0.0, float(time_limit) - (time.monotonic() - started))
+        if remaining <= 0:
+            return "time_limit", "The LP model setup exceeded its time budget.", None
+        if highs.setOptionValue("time_limit", remaining) != highspy.HighsStatus.kOk:
+            raise RuntimeError("HiGHS rejected the LP time limit.")
     highs.run()
     model_status = highs.getModelStatus()
     solution_data = highs.getSolution()
@@ -1716,6 +1748,7 @@ DEFAULT_COMPACTNESS_STRENGTH = 1.0
 # HiGHS presolve can exceed the solver time limit on large models. Each
 # candidate adds several columns and constraints before adjacency is counted.
 DEFAULT_COMPACTNESS_MAX_CANDIDATES = 100_000
+DEFAULT_AUTO_COMPACTNESS_MAX_CANDIDATES = 25_000
 
 
 def compactness_skipped_warning(compactness_report: Mapping[str, Any]) -> str:
@@ -1768,6 +1801,7 @@ class CompactnessResult:
 
     stratum_demands: dict[tuple[int, str], float]
     report: dict[str, Any]
+    pixel_index: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = None
 
 
 def _pixel_sides_km(pixel_areas_km2: np.ndarray) -> np.ndarray:
@@ -2169,11 +2203,14 @@ def _solve_milp(
     warm_start: Optional[np.ndarray],
     killed_callback=None,
     mip_rel_gap: Optional[float] = None,
+    timings: Optional[dict[str, float]] = None,
 ) -> Tuple[str, Optional[np.ndarray], Optional[float]]:
     """Solve a MILP with HiGHS; returns (status, solution, relative gap).
 
     HiGHS reports "optimal" once the relative gap is within ``mip_rel_gap``.
     """
+    started = time.monotonic()
+    diagnostics = timings if timings is not None else {}
     if backend == "scipy":
         from scipy.optimize import Bounds, LinearConstraint, milp
 
@@ -2189,6 +2226,7 @@ def _solve_milp(
             constraints=LinearConstraint(matrix, row_lower, row_upper),
             options=options,
         )
+        diagnostics["solver_seconds"] = time.monotonic() - started
         solution = None if result.x is None else np.asarray(result.x, dtype=float)
         status = {0: "optimal", 1: "time_limit", 2: "infeasible", 3: "unbounded"}.get(
             int(result.status), "solver_error"
@@ -2200,11 +2238,11 @@ def _solve_milp(
     import highspy
     from scipy.sparse import csr_matrix
 
+    setup_started = time.monotonic()
     highs = highspy.Highs()
     highs.setOptionValue("output_flag", False)
+    highs.setOptionValue("parallel", "on")
     highs.setOptionValue("threads", int(threads))
-    if time_limit is not None:
-        highs.setOptionValue("time_limit", float(time_limit))
     if mip_rel_gap is not None:
         highs.setOptionValue("mip_rel_gap", float(mip_rel_gap))
     lp = highspy.HighsLp()
@@ -2227,10 +2265,12 @@ def _solve_milp(
     if highs.passModel(lp) != highspy.HighsStatus.kOk:
         raise RuntimeError("HiGHS could not load the compactness model.")
     if warm_start is not None:
+        warm_start_started = time.monotonic()
         start = highspy.HighsSolution()
         start.col_value = list(map(float, warm_start))
         start.value_valid = True
         highs.setSolution(start)
+        diagnostics["warm_start_seconds"] = time.monotonic() - warm_start_started
     if killed_callback:
 
         def interrupt_on_cancel(event, callback_message, output, input_data, user):
@@ -2239,8 +2279,22 @@ def _solve_milp(
 
         highs.setCallback(interrupt_on_cancel, highs)
         highs.enableCallbacks()
+    diagnostics["model_setup_seconds"] = (
+        time.monotonic() - setup_started - diagnostics.get("warm_start_seconds", 0.0)
+    )
+    run_started = time.monotonic()
+    if time_limit is not None:
+        remaining = max(0.0, float(time_limit) - (run_started - started))
+        if remaining <= 0:
+            diagnostics["solver_seconds"] = 0.0
+            diagnostics["total_seconds"] = time.monotonic() - started
+            return "time_limit", None, None
+        if highs.setOptionValue("time_limit", remaining) != highspy.HighsStatus.kOk:
+            raise RuntimeError("HiGHS rejected the compactness time limit.")
     highs.run()
+    diagnostics["solver_seconds"] = time.monotonic() - run_started
     model_status = highs.getModelStatus()
+    extraction_started = time.monotonic()
     solution_data = highs.getSolution()
     solution = (
         np.asarray(solution_data.col_value, dtype=float)
@@ -2248,6 +2302,8 @@ def _solve_milp(
         else None
     )
     gap = float(highs.getInfo().mip_gap) if solution is not None else None
+    diagnostics["solution_extraction_seconds"] = time.monotonic() - extraction_started
+    diagnostics["total_seconds"] = time.monotonic() - started
     if model_status == highspy.HighsModelStatus.kOptimal:
         return "optimal", solution, gap
     if model_status == highspy.HighsModelStatus.kInfeasible:
@@ -2279,6 +2335,7 @@ def improve_compactness(
     threads: int = 0,
     killed_callback=None,
     adjacency: Optional[StratumAdjacency] = None,
+    mode: str = "auto",
 ) -> CompactnessResult:
     """Choose which strata receive the LP's treated area so patches are compact.
 
@@ -2292,6 +2349,8 @@ def improve_compactness(
 
     if balance not in ("auto", "efficient", "compact"):
         raise ValueError(f"Unsupported compactness balance: {balance!r}.")
+    if mode not in ("auto", "greedy", "full"):
+        raise ValueError(f"Unsupported compactness mode: {mode!r}.")
     if adjacency_mode not in ADJACENCY_MODES:
         raise ValueError(f"Unsupported compactness adjacency: {adjacency_mode!r}.")
     if not 0 <= outer_edge_factor <= 1:
@@ -2309,14 +2368,17 @@ def improve_compactness(
     if planning_units.stratum_ids is None:
         raise ValueError("Planning units do not include a stratum-ID raster.")
     started = time.monotonic()
+    timing_seconds: dict[str, float] = {}
     n_strata = len(planning_units.strata)
     stratum_areas = np.zeros(n_strata, dtype=np.float64)
     for row in planning_units.strata:
         stratum_areas[int(row["stratum_id"])] = float(row["area_km2"])
+    adjacency_started = time.monotonic()
     if adjacency is None:
         adjacency = compute_stratum_adjacency(
             planning_units.stratum_ids, pixel_areas_km2
         )
+    timing_seconds["adjacency"] = time.monotonic() - adjacency_started
     if adjacency.n_strata < n_strata:
         adjacency = dataclasses.replace(
             adjacency,
@@ -2324,9 +2386,10 @@ def improve_compactness(
             outer_km=np.pad(adjacency.outer_km, (0, n_strata - adjacency.n_strata)),
         )
     perimeter = adjacency.perimeter(outer_edge_factor)
-    _, _, a_min, _ = _stratum_pixel_index(
+    pixel_index = _stratum_pixel_index(
         planning_units.stratum_ids, pixel_areas_km2, n_strata
     )
+    _, _, a_min, _ = pixel_index
 
     records = model.variable_records
     x_count = len(records)
@@ -2346,6 +2409,7 @@ def improve_compactness(
     intervention_order = [_as_mapping(row)["id"] for row in interventions]
     report: dict[str, Any] = {
         "mode": "balanced",
+        "strategy": mode,
         "balance": balance,
         "adjacency": adjacency_mode,
         "outer_edge_factor": float(outer_edge_factor),
@@ -2355,6 +2419,7 @@ def improve_compactness(
         "exact_solve_skipped": False,
     }
 
+    fallback_started = time.monotonic()
     tie_rule = _disaggregate_by_tie_rule(
         model, values, planning_units.strata, _ranking_keys(model, result)
     )
@@ -2395,6 +2460,7 @@ def improve_compactness(
         greedy, greedy_boundary = tie_allocation, tie_boundary
         report["method"] = "tie_rule"
     chosen = greedy
+    timing_seconds["fallback"] = time.monotonic() - fallback_started
 
     def candidate_pairs(variables):
         return [
@@ -2406,37 +2472,63 @@ def improve_compactness(
             if 0 <= int(s) < n_strata
         ]
 
-    extended = list(range(x_count))
-    pairs = candidate_pairs(extended)
-    report["candidate_set"] = "all_variables"
-    if len(pairs) > max_candidates:
-        pairs = candidate_pairs(support)
-        report["candidate_set"] = "lp_support_candidate_limit"
-    candidate_variables = sorted({v for _, v in pairs})
-    for v in candidate_variables:
-        group_strata.setdefault(
-            int(records[v]["group_index"]),
-            sorted(
-                int(s)
-                for s in model.group_records[records[v]["group_index"]][
-                    "source_stratum_ids"
-                ]
-                if 0 <= int(s) < n_strata
-            ),
+    candidate_started = time.monotonic()
+
+    def candidate_count(variables):
+        return sum(
+            sum(
+                0 <= int(stratum_id) < n_strata
+                for stratum_id in model.group_records[
+                    records[variable_index]["group_index"]
+                ]["source_stratum_ids"]
+            )
+            for variable_index in variables
         )
-    report["candidates"] = len(pairs)
+
+    all_candidate_count = candidate_count(range(x_count))
+    support_candidate_count = candidate_count(support)
+    report["estimated_all_candidates"] = all_candidate_count
+    report["estimated_support_candidates"] = support_candidate_count
+    candidate_set = "all_variables"
+    selected_variables = range(x_count)
+    if all_candidate_count > max_candidates:
+        selected_variables = support
+        candidate_set = "lp_support_candidate_limit"
+    selected_candidate_count = (
+        all_candidate_count
+        if candidate_set == "all_variables"
+        else support_candidate_count
+    )
+    auto_cutoff_exceeded = (
+        mode == "auto"
+        and selected_candidate_count > DEFAULT_AUTO_COMPACTNESS_MAX_CANDIDATES
+    )
+    report["candidate_set"] = candidate_set
+    report["candidates"] = selected_candidate_count
+    timing_seconds["candidate_estimation"] = time.monotonic() - candidate_started
     remaining = (
         None if time_limit is None else time_limit - (time.monotonic() - started)
     )
-    if not pairs:
-        report["reason"] = "No treated area to place."
-    elif len(pairs) > max_candidates:
+    if mode == "greedy":
+        report["exact_solve_skipped"] = True
+        report["reason"] = "Fast greedy compactness was selected."
+    elif auto_cutoff_exceeded:
+        report["exact_solve_skipped"] = True
+        report["reason"] = (
+            f"Automatic mode uses the greedy allocation above "
+            f"{DEFAULT_AUTO_COMPACTNESS_MAX_CANDIDATES:,} candidate "
+            "area-intervention combinations."
+        )
+    elif selected_candidate_count > max_candidates:
         report["exact_solve_skipped"] = True
         report["reason"] = (
             f"The plan is too large for the exact compactness solve "
-            f"({len(pairs):,} candidate area-intervention combinations; the limit "
-            f"is {max_candidates:,})."
+            f"({selected_candidate_count:,} candidate area-intervention "
+            f"combinations; the limit is {max_candidates:,})."
         )
+    elif not selected_candidate_count:
+        pairs = []
+        report["reason"] = "No treated area to place."
     elif remaining is not None and remaining <= 0:
         report["exact_solve_skipped"] = True
         report["reason"] = (
@@ -2445,6 +2537,21 @@ def improve_compactness(
     elif killed_callback and killed_callback():
         report["reason"] = "Cancelled before the compactness MILP."
     else:
+        milp_build_started = time.monotonic()
+        pairs = candidate_pairs(selected_variables)
+        candidate_variables = sorted({v for _, v in pairs})
+        for v in candidate_variables:
+            group_strata.setdefault(
+                int(records[v]["group_index"]),
+                sorted(
+                    int(s)
+                    for s in model.group_records[records[v]["group_index"]][
+                        "source_stratum_ids"
+                    ]
+                    if 0 <= int(s) < n_strata
+                ),
+            )
+        report["candidates"] = len(pairs)
         n_lp = model.matrix.shape[1]
         n_pairs = len(pairs)
         candidate_strata = sorted({s for s, _ in pairs})
@@ -2693,6 +2800,8 @@ def improve_compactness(
         selection_objective[f_base:z_base] += 1e-7 * boundary_zero
         solve_records: dict[str, dict[str, Any]] = {}
         candidate_solutions: dict[str, np.ndarray] = {}
+        timing_seconds["milp_model_build"] = time.monotonic() - milp_build_started
+
         def solve_anchor(
             name, objective_vector, solve_matrix, solve_lower, solve_upper, start
         ):
@@ -2703,6 +2812,7 @@ def improve_compactness(
                 None if budget_left is None else budget_left / planned_solves_left
             )
             milp_started = time.monotonic()
+            stage_timings: dict[str, float] = {}
             if killed_callback and killed_callback():
                 status, solution, gap = "cancelled", None, None
             elif allocation is not None and allocation <= 0:
@@ -2731,11 +2841,14 @@ def improve_compactness(
                     start,
                     killed_callback,
                     DEFAULT_COMPACTNESS_MIP_GAP,
+                    stage_timings,
                 )
+                stage_timings["total_seconds"] = time.monotonic() - milp_started
             solve_records[name] = {
                 "status": status,
                 "gap": gap if gap is not None and math.isfinite(gap) else None,
                 "seconds": time.monotonic() - milp_started,
+                **stage_timings,
             }
             if solution is not None:
                 candidate_solutions[name] = solution
@@ -2894,6 +3007,13 @@ def improve_compactness(
         report["milp_gap"] = last_solver_stage.get("gap")
         report["milp_seconds"] = sum(
             stage["seconds"] for stage in solve_records.values()
+        )
+        report["milp_setup_seconds"] = sum(
+            stage.get("model_setup_seconds", 0.0) + stage.get("warm_start_seconds", 0.0)
+            for stage in solve_records.values()
+        )
+        report["milp_solver_seconds"] = sum(
+            stage.get("solver_seconds", 0.0) for stage in solve_records.values()
         )
 
         if chosen_solution is not None:
@@ -3090,10 +3210,12 @@ def improve_compactness(
             },
         ]
     report["elapsed_seconds"] = time.monotonic() - started
+    timing_seconds["total"] = report["elapsed_seconds"]
+    report["timings_seconds"] = timing_seconds
     demands: dict[tuple[int, str], float] = defaultdict(float)
     for (s, v), area in chosen.items():
         demands[(int(s), records[v]["intervention_id"])] += area
-    return CompactnessResult(dict(demands), report)
+    return CompactnessResult(dict(demands), report, pixel_index)
 
 
 def _fold_slivers(
@@ -3241,6 +3363,7 @@ def build_allocation_arrays(
     stratum_demands: Optional[Mapping[tuple[int, str], float]] = None,
     compact_fill: Optional[str] = None,
     patch_min_area_km2: float = 1.0,
+    pixel_index: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
     """Disaggregate an LP solution to whole pixels without exceeding LP quotas.
 
@@ -3329,9 +3452,10 @@ def build_allocation_arrays(
     flat_areas = pixel_areas_km2.ravel()
     actual_by_variable: dict[tuple[int, str], float] = defaultdict(float)
     used = np.zeros(arr.shape, dtype=bool)
-    pixel_index = _stratum_pixel_index(
-        planning_units.stratum_ids, pixel_areas_km2, len(planning_units.strata)
-    )
+    if pixel_index is None:
+        pixel_index = _stratum_pixel_index(
+            planning_units.stratum_ids, pixel_areas_km2, len(planning_units.strata)
+        )
 
     def is_partial(item) -> bool:
         (stratum_id, _), target_area = item
@@ -3784,6 +3908,7 @@ def write_allocation(
     stratum_demands: Optional[Mapping[tuple[int, str], float]] = None,
     compact_fill: Optional[str] = None,
     patch_min_area_km2: float = 1.0,
+    pixel_index: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = None,
 ) -> dict[str, Any]:
     """Write the three-band integer allocation GeoTIFF and return its audit."""
     from osgeo import gdal
@@ -3803,6 +3928,7 @@ def write_allocation(
         stratum_demands=stratum_demands,
         compact_fill=compact_fill,
         patch_min_area_km2=patch_min_area_km2,
+        pixel_index=pixel_index,
     )
     driver = gdal.GetDriverByName("GTiff")
     dataset = driver.Create(
@@ -3869,6 +3995,7 @@ def optimize_allocation(
     how finely the optimizer distinguishes its costs.
     """
     run_started = time.monotonic()
+    phase_timings: dict[str, float] = {}
     setting_values = _as_mapping(settings) if settings is not None else {}
     compactness = setting_values.get("compactness", True)
     if not isinstance(compactness, bool):
@@ -3881,15 +4008,30 @@ def optimize_allocation(
     if compactness_strength is not None:
         compactness_strength = float(compactness_strength)
     adjacency_mode = setting_values.get("compactness_adjacency", "same_intervention")
+    compactness_mode = setting_values.get("compactness_mode", "auto")
     time_limit = setting_values.get("max_run_seconds", 600)
+    solver_threads = setting_values.get("threads", 0)
+    worker_threads = setting_values.get("worker_threads", 1)
+    solver_backend = setting_values.get("solver_backend", "scipy")
+    if (
+        isinstance(solver_threads, bool)
+        or not isinstance(solver_threads, (int, np.integer))
+        or not 0 <= solver_threads <= 64
+    ):
+        raise ValueError("threads must be between zero and 64.")
+    if (
+        isinstance(worker_threads, bool)
+        or not isinstance(worker_threads, (int, np.integer))
+        or not 1 <= worker_threads <= 16
+    ):
+        raise ValueError("worker_threads must be between 1 and 16.")
     compactness_max_candidates = int(
         setting_values.get(
             "compactness_max_candidates", DEFAULT_COMPACTNESS_MAX_CANDIDATES
         )
     )
     compactness_time_limit = setting_values.get("compactness_time_limit_seconds")
-    # Solver stages stop early enough to leave time for writing the rasters, so
-    # the whole run ends within max_run_seconds.
+    # Reserve some of the budget for writing outputs after optimization.
     solve_deadline = (
         None
         if time_limit is None
@@ -3989,6 +4131,7 @@ def optimize_allocation(
     risk_bins = setting_values.get(
         "risk_bins", setting_values.get("cost_risk_bins", DEFAULT_VALUE_BINS)
     )
+    phase_started = time.monotonic()
     planning_units = build_planning_units(
         arr=arr,
         pixel_areas_km2=pixel_areas_km2,
@@ -4021,6 +4164,16 @@ def optimize_allocation(
             for row in scoped_interventions
             if row["id"] in intervention_effectiveness
         },
+        worker_threads=int(setting_values.get("worker_threads", 1)),
+    )
+    phase_timings["planning_units"] = time.monotonic() - phase_started
+    logger.info(
+        "Planning units built in %.1f s: %,d units and %,d strata.",
+        phase_timings["planning_units"],
+        int(np.max(planning_units.unit_ids) + 1)
+        if np.any(planning_units.unit_ids >= 0)
+        else 0,
+        len(planning_units.strata),
     )
     if progress_callback:
         progress_callback(20.0)
@@ -4031,6 +4184,7 @@ def optimize_allocation(
         region_areas[scope_id] = float(
             np.sum(pixel_areas_km2[(planning_units.unit_ids >= 0) & mask])
         )
+    phase_started = time.monotonic()
     model = build_model(
         planning_units.strata,
         scoped_interventions,
@@ -4043,24 +4197,48 @@ def optimize_allocation(
             setting_values.get("objective_tolerance", DEFAULT_OBJECTIVE_TOLERANCE)
         ),
     )
+    phase_timings["lp_model"] = time.monotonic() - phase_started
+    matrix_storage_bytes = sum(
+        values.nbytes
+        for values in (model.matrix.data, model.matrix.indices, model.matrix.indptr)
+    )
+    lp_numeric_storage_bytes = (
+        matrix_storage_bytes + model.rhs.nbytes + model.cost.nbytes
+    )
+    logger.info(
+        "LP model built in %.1f s: %,d variables, %,d constraints, %,d "
+        "nonzero coefficients (%.1f MiB numeric storage).",
+        phase_timings["lp_model"],
+        len(model.variable_records),
+        model.matrix.shape[0],
+        model.matrix.nnz,
+        lp_numeric_storage_bytes / (1024 * 1024),
+    )
     if progress_callback:
         progress_callback(30.0)
+    phase_started = time.monotonic()
     result = solve_model(
         model,
-        backend=setting_values.get("solver_backend", "scipy"),
-        time_limit=None if time_limit is None else max(1.0, solve_seconds_left()),
-        threads=setting_values.get("threads", 0),
+        backend=solver_backend,
+        time_limit=None if time_limit is None else solve_seconds_left(),
+        threads=solver_threads,
         killed_callback=killed_callback,
         progress_callback=lambda pct: (
             progress_callback(30.0 + pct * 0.4) if progress_callback else None
         ),
     )
+    phase_timings["lp_solve"] = time.monotonic() - phase_started
     report = {
         "status": result.status,
         "message": result.message,
         "objective": model.objective,
         "solver": result.solver,
         "elapsed_seconds": result.elapsed_seconds,
+        "runtime_seconds": phase_timings,
+        "memory_bytes": {
+            "lp_constraint_matrix": int(matrix_storage_bytes),
+            "lp_numeric_arrays": int(lp_numeric_storage_bytes),
+        },
         "cost_lp": result.objective_cost,
         "weighted_shortfall_lp": result.weighted_shortfall,
         "benefit_lp": result.benefit,
@@ -4078,13 +4256,15 @@ def optimize_allocation(
             ),
             "planning_unit_size_km": setting_values.get("planning_unit_size_km"),
             "compactness_max_candidates": compactness_max_candidates,
+            "compactness_mode": compactness_mode,
             "compactness_time_limit_seconds": compactness_time_limit,
             "compactness_mip_gap": DEFAULT_COMPACTNESS_MIP_GAP,
             "write_reserve_seconds": None
             if time_limit is None
             else _write_reserve_seconds(time_limit),
-            "solver_backend": setting_values.get("solver_backend", "scipy"),
-            "threads": setting_values.get("threads", 0),
+            "solver_backend": solver_backend,
+            "threads": solver_threads,
+            "worker_threads": worker_threads,
             "compactness": compactness,
             "compactness_balance": compactness_balance,
             "compactness_max_loss_percent": compactness_max_loss,
@@ -4111,11 +4291,17 @@ def optimize_allocation(
             "value_bins": planning_units.value_bins,
         },
     }
+    if solver_backend == "scipy" and solver_threads:
+        report["warnings"].append(
+            "The requested solver thread count is supported only by highspy."
+        )
     if result.status != "optimal":
+        phase_timings["total"] = time.monotonic() - run_started
         if progress_callback:
             progress_callback(100.0)
         return report, None
     stratum_demands = None
+    allocation_pixel_index = None
     if not compactness:
         report["compactness"] = {"mode": "off"}
     else:
@@ -4131,6 +4317,7 @@ def optimize_allocation(
             remaining = compactness_budget
         else:
             remaining = min(remaining, compactness_budget)
+        phase_started = time.monotonic()
         compact = improve_compactness(
             planning_units,
             pixel_areas_km2,
@@ -4145,12 +4332,15 @@ def optimize_allocation(
                 setting_values.get("compactness_outer_edge_factor", 1.0)
             ),
             max_candidates=compactness_max_candidates,
-            backend=setting_values.get("solver_backend", "scipy"),
+            backend=solver_backend,
             time_limit=remaining,
-            threads=setting_values.get("threads", 0),
+            threads=solver_threads,
             killed_callback=killed_callback,
+            mode=compactness_mode,
         )
+        phase_timings["compactness"] = time.monotonic() - phase_started
         stratum_demands = compact.stratum_demands
+        allocation_pixel_index = compact.pixel_index
         report["compactness"] = compact.report
         if compact.report.get("exact_solve_skipped"):
             report["warnings"].append(compactness_skipped_warning(compact.report))
@@ -4158,6 +4348,7 @@ def optimize_allocation(
         raise RuntimeError("Optimization cancelled before allocation writing.")
     if progress_callback:
         progress_callback(90.0)
+    phase_started = time.monotonic()
     allocation_report = write_allocation(
         output_path=output_path,
         arr=arr,
@@ -4176,13 +4367,20 @@ def optimize_allocation(
         stratum_demands=stratum_demands,
         compact_fill=None if not compactness else adjacency_mode,
         patch_min_area_km2=float(setting_values.get("patch_min_area_km2", 1.0)),
+        pixel_index=allocation_pixel_index,
     )
+    phase_timings["allocation_and_output"] = time.monotonic() - phase_started
     if model.budget is not None:
         allocation_report["unspent_budget"] = max(
             0.0, float(model.budget) - allocation_report["actual_cost"]
         )
     report["allocation"] = allocation_report
     report["status"] = allocation_report["status"]
+    phase_timings["total"] = time.monotonic() - run_started
+    logger.info(
+        "Optimization phase timings (s): %s",
+        ", ".join(f"{name}={seconds:.1f}" for name, seconds in phase_timings.items()),
+    )
     if progress_callback:
         progress_callback(100.0)
     return report, output_path
