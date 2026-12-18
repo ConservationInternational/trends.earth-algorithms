@@ -1748,7 +1748,6 @@ DEFAULT_COMPACTNESS_STRENGTH = 1.0
 # HiGHS presolve can exceed the solver time limit on large models. Each
 # candidate adds several columns and constraints before adjacency is counted.
 DEFAULT_COMPACTNESS_MAX_CANDIDATES = 100_000
-DEFAULT_AUTO_COMPACTNESS_MAX_CANDIDATES = 25_000
 
 
 def compactness_skipped_warning(compactness_report: Mapping[str, Any]) -> str:
@@ -1762,7 +1761,8 @@ def compactness_skipped_warning(compactness_report: Mapping[str, Any]) -> str:
             (
                 "Intervention areas were grouped with a faster approximate method "
                 "instead, so they may be more scattered than an exact solve would "
-                "produce. Targets, budgets and limits are still met."
+                "produce. Hard constraints remain in force; any target shortfall "
+                "is reported."
             ),
         )
         if part
@@ -1772,6 +1772,94 @@ def compactness_skipped_warning(compactness_report: Mapping[str, Any]) -> str:
 def _write_reserve_seconds(time_limit: float) -> float:
     """Part of the run-time limit kept back for writing rasters after solving."""
     return min(60.0, 0.1 * float(time_limit))
+
+
+def _adaptive_spatial_candidate_pairs(
+    greedy: Mapping[tuple[int, int], float],
+    variable_records: Sequence[Mapping[str, Any]],
+    group_records: Sequence[Mapping[str, Any]],
+    adjacency: "StratumAdjacency",
+    n_strata: int,
+    max_candidates: int,
+    radius: int,
+) -> tuple[list[tuple[int, int]], dict[str, Any]]:
+    """Build a bounded candidate set around the incumbent's spatial footprint."""
+    if radius not in (1, 2):
+        raise ValueError("Adaptive compactness radius must be one or two.")
+    pairs = set(greedy)
+    if len(pairs) > max_candidates:
+        return [], {
+            "candidate_scope": "incumbent_exceeds_limit",
+            "candidate_radius": 0,
+            "incumbent_candidates": len(pairs),
+            "candidate_limit": max_candidates,
+        }
+
+    stratum_group = np.full(n_strata, -1, dtype=np.int32)
+    for group_index, group in enumerate(group_records):
+        stratum_ids = np.asarray(group["source_stratum_ids"], dtype=np.int32)
+        stratum_group[stratum_ids] = group_index
+    variables_by_group: dict[int, list[int]] = defaultdict(list)
+    for variable_index, variable in enumerate(variable_records):
+        variables_by_group[int(variable["group_index"])].append(variable_index)
+
+    visited = np.zeros(n_strata, dtype=bool)
+    frontier = np.zeros(n_strata, dtype=bool)
+    seed_strata = np.fromiter(
+        {int(stratum_id) for stratum_id, _ in pairs},
+        dtype=np.int32,
+    )
+    visited[seed_strata] = True
+    frontier[seed_strata] = True
+    expanded_rings = 0
+    candidate_limit_reached = False
+
+    for _ in range(radius):
+        touches_a = frontier[adjacency.pair_a]
+        touches_b = frontier[adjacency.pair_b]
+        neighbors_a = touches_b & ~visited[adjacency.pair_a]
+        neighbors_b = touches_a & ~visited[adjacency.pair_b]
+        neighbor_ids = np.concatenate(
+            (adjacency.pair_a[neighbors_a], adjacency.pair_b[neighbors_b])
+        )
+        neighbor_weights = np.concatenate(
+            (adjacency.shared_km[neighbors_a], adjacency.shared_km[neighbors_b])
+        )
+        if not neighbor_ids.size:
+            break
+        edge_score = np.bincount(
+            neighbor_ids, weights=neighbor_weights, minlength=n_strata
+        )
+        next_ids = np.flatnonzero((edge_score > 0) & ~visited)
+        visited[next_ids] = True
+        frontier[:] = False
+        frontier[next_ids] = True
+        expanded_rings += 1
+
+        # Prefer cells with more shared boundary to the previous ring. This
+        # spreads the bounded search over the active spatial frontier rather
+        # than favoring low-index raster cells.
+        ordered_ids = next_ids[np.lexsort((next_ids, -edge_score[next_ids]))]
+        for stratum_id in ordered_ids:
+            group_index = int(stratum_group[stratum_id])
+            candidate_variables = variables_by_group.get(group_index, ())
+            if len(pairs) + len(candidate_variables) > max_candidates:
+                candidate_limit_reached = True
+                continue
+            pairs.update(
+                (stratum_id, variable_index) for variable_index in candidate_variables
+            )
+        if len(pairs) >= max_candidates:
+            candidate_limit_reached = True
+            break
+
+    return sorted(pairs), {
+        "candidate_scope": "incumbent_neighborhood",
+        "candidate_radius": expanded_rings,
+        "incumbent_candidates": len(greedy),
+        "candidate_limit": max_candidates,
+        "candidate_limit_reached": candidate_limit_reached,
+    }
 
 
 _AREA_TOL = 1e-10
@@ -1928,18 +2016,33 @@ def _model_boundary(
     adjacency: StratumAdjacency,
     perimeter: np.ndarray,
     adjacency_mode: str,
+    action_pair_weights: Optional[Mapping[str, Mapping[str, float]]] = None,
 ) -> float:
     """Boundary length implied by a stratum allocation, as the MILP measures it."""
     selected: dict[str, set[int]] = defaultdict(set)
     for (stratum_id, variable_index), area in allocation.items():
         if area > _AREA_TOL:
-            key = (
-                variable_records[variable_index]["intervention_id"]
-                if adjacency_mode == "same_intervention"
-                else ""
-            )
+            key = variable_records[variable_index]["intervention_id"]
             selected[key].add(int(stratum_id))
     total = 0.0
+    if action_pair_weights is not None:
+        masks = {}
+        for action_id, strata in selected.items():
+            mask = np.zeros(adjacency.n_strata, dtype=bool)
+            mask[list(strata)] = True
+            masks[action_id] = mask
+            total += float(np.sum(perimeter[mask]))
+        for action_a, mask_a in masks.items():
+            for action_b, mask_b in masks.items():
+                weight = float(action_pair_weights[action_a][action_b])
+                if weight == 0:
+                    continue
+                both = mask_a[adjacency.pair_a] & mask_b[adjacency.pair_b]
+                total -= 2.0 * weight * float(np.sum(adjacency.shared_km[both]))
+        return total
+
+    if adjacency_mode == "any_intervention":
+        selected = {"": set().union(*selected.values())} if selected else {}
     for strata in selected.values():
         mask = np.zeros(adjacency.n_strata, dtype=bool)
         mask[list(strata)] = True
@@ -1948,6 +2051,48 @@ def _model_boundary(
             both = mask[adjacency.pair_a] & mask[adjacency.pair_b]
             total -= 2.0 * float(np.sum(adjacency.shared_km[both]))
     return total
+
+
+def _normalize_action_pair_weights(
+    weights: Optional[Mapping[str, Mapping[str, Any]]],
+    intervention_ids: Sequence[str],
+) -> Optional[dict[str, dict[str, float]]]:
+    if weights is None:
+        return None
+    if not isinstance(weights, Mapping) or any(
+        not isinstance(row, Mapping) for row in weights.values()
+    ):
+        raise ValueError("Action-pair weights must be a mapping of mappings.")
+    known_ids = set(intervention_ids)
+    if set(weights) - known_ids:
+        raise ValueError("Action-pair weights contain an unknown intervention ID.")
+    normalized: dict[str, dict[str, float]] = {}
+    for action_a in intervention_ids:
+        row = weights.get(action_a, {})
+        if set(row) - known_ids:
+            raise ValueError("Action-pair weights contain an unknown intervention ID.")
+        normalized[action_a] = {}
+        for action_b in intervention_ids:
+            value = row.get(action_b, 1.0 if action_a == action_b else 0.0)
+            if isinstance(value, bool):
+                raise ValueError("Action-pair weights must be numeric.")
+            try:
+                weight = float(value)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Action-pair weights must be numeric.") from exc
+            if not math.isfinite(weight) or not -1.0 <= weight <= 1.0:
+                raise ValueError("Action-pair weights must be between -1 and 1.")
+            normalized[action_a][action_b] = weight
+    for action_a in intervention_ids:
+        for action_b in intervention_ids:
+            if not math.isclose(
+                normalized[action_a][action_b],
+                normalized[action_b][action_a],
+                rel_tol=0.0,
+                abs_tol=1e-12,
+            ):
+                raise ValueError("Action-pair weights must be symmetric.")
+    return normalized
 
 
 RankingKey = list[
@@ -2335,7 +2480,8 @@ def improve_compactness(
     threads: int = 0,
     killed_callback=None,
     adjacency: Optional[StratumAdjacency] = None,
-    mode: str = "auto",
+    mode: str = "balanced",
+    action_pair_weights: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> CompactnessResult:
     """Choose which strata receive the LP's treated area so patches are compact.
 
@@ -2349,7 +2495,7 @@ def improve_compactness(
 
     if balance not in ("auto", "efficient", "compact"):
         raise ValueError(f"Unsupported compactness balance: {balance!r}.")
-    if mode not in ("auto", "greedy", "full"):
+    if mode not in ("fast", "balanced", "thorough", "full"):
         raise ValueError(f"Unsupported compactness mode: {mode!r}.")
     if adjacency_mode not in ADJACENCY_MODES:
         raise ValueError(f"Unsupported compactness adjacency: {adjacency_mode!r}.")
@@ -2407,11 +2553,19 @@ def improve_compactness(
         for v in support
     }
     intervention_order = [_as_mapping(row)["id"] for row in interventions]
+    normalized_action_pair_weights = _normalize_action_pair_weights(
+        action_pair_weights, intervention_order
+    )
+    if normalized_action_pair_weights is not None:
+        report_adjacency = "action_pair_weights"
+    else:
+        report_adjacency = adjacency_mode
     report: dict[str, Any] = {
-        "mode": "balanced",
+        "mode": mode,
         "strategy": mode,
         "balance": balance,
-        "adjacency": adjacency_mode,
+        "adjacency": report_adjacency,
+        "action_pair_weights": normalized_action_pair_weights,
         "outer_edge_factor": float(outer_edge_factor),
         "maximum_loss_percent": float(max_loss_percent),
         "time_limit_seconds": time_limit,
@@ -2445,10 +2599,20 @@ def improve_compactness(
         intervention_order,
     )
     greedy_boundary = _model_boundary(
-        greedy, records, adjacency, perimeter, adjacency_mode
+        greedy,
+        records,
+        adjacency,
+        perimeter,
+        adjacency_mode,
+        normalized_action_pair_weights,
     )
     tie_boundary = _model_boundary(
-        tie_allocation, records, adjacency, perimeter, adjacency_mode
+        tie_allocation,
+        records,
+        adjacency,
+        perimeter,
+        adjacency_mode,
+        normalized_action_pair_weights,
     )
     report["model_boundary_km"] = {
         "tie_rule": tie_boundary,
@@ -2489,42 +2653,68 @@ def improve_compactness(
     support_candidate_count = candidate_count(support)
     report["estimated_all_candidates"] = all_candidate_count
     report["estimated_support_candidates"] = support_candidate_count
+    selected_pairs = []
     candidate_set = "all_variables"
-    selected_variables = range(x_count)
-    if all_candidate_count > max_candidates:
-        selected_variables = support
-        candidate_set = "lp_support_candidate_limit"
-    selected_candidate_count = (
-        all_candidate_count
-        if candidate_set == "all_variables"
-        else support_candidate_count
-    )
-    auto_cutoff_exceeded = (
-        mode == "auto"
-        and selected_candidate_count > DEFAULT_AUTO_COMPACTNESS_MAX_CANDIDATES
-    )
+    candidate_details: dict[str, Any] = {}
+    if mode == "fast":
+        candidate_set = "greedy_only"
+        selected_candidate_count = 0
+    elif all_candidate_count <= max_candidates:
+        selected_pairs = candidate_pairs(range(x_count))
+        selected_candidate_count = len(selected_pairs)
+    elif mode == "full":
+        candidate_set = "all_candidates_over_limit"
+        selected_candidate_count = all_candidate_count
+    else:
+        radius = 1 if mode == "balanced" else 2
+        selected_pairs, candidate_details = _adaptive_spatial_candidate_pairs(
+            greedy,
+            records,
+            model.group_records,
+            adjacency,
+            n_strata,
+            max_candidates,
+            radius,
+        )
+        candidate_set = candidate_details["candidate_scope"]
+        selected_candidate_count = len(selected_pairs)
     report["candidate_set"] = candidate_set
+    report["all_eligible_candidates"] = all_candidate_count
+    report["candidate_scope"] = candidate_details.get("candidate_scope", candidate_set)
+    report["candidate_radius"] = candidate_details.get("candidate_radius", 0)
+    report["candidate_limit_reached"] = candidate_details.get(
+        "candidate_limit_reached", False
+    )
+    report["incumbent_candidates"] = candidate_details.get(
+        "incumbent_candidates", len(greedy)
+    )
     report["candidates"] = selected_candidate_count
+    report["optimality_gap_scope"] = {
+        "all_variables": "all_eligible_pairs",
+        "incumbent_neighborhood": "incumbent_neighborhood",
+    }.get(candidate_set, "not_applicable")
+    report["candidate_domain_optimality_certified"] = False
     timing_seconds["candidate_estimation"] = time.monotonic() - candidate_started
     remaining = (
         None if time_limit is None else time_limit - (time.monotonic() - started)
     )
-    if mode == "greedy":
+    if mode == "fast":
         report["exact_solve_skipped"] = True
-        report["reason"] = "Fast greedy compactness was selected."
-    elif auto_cutoff_exceeded:
+        report["reason"] = "Fast mode selected the greedy or tie-rule allocation."
+    elif candidate_set == "incumbent_exceeds_limit":
         report["exact_solve_skipped"] = True
         report["reason"] = (
-            f"Automatic mode uses the greedy allocation above "
-            f"{DEFAULT_AUTO_COMPACTNESS_MAX_CANDIDATES:,} candidate "
-            "area-intervention combinations."
+            "The feasible incumbent alone exceeds the compactness candidate "
+            f"limit ({candidate_details['incumbent_candidates']:,} > "
+            f"{max_candidates:,})."
         )
-    elif selected_candidate_count > max_candidates:
+    elif mode == "full" and all_candidate_count > max_candidates:
         report["exact_solve_skipped"] = True
         report["reason"] = (
-            f"The plan is too large for the exact compactness solve "
-            f"({selected_candidate_count:,} candidate area-intervention "
-            f"combinations; the limit is {max_candidates:,})."
+            "Full mode requested all eligible pairs, but the estimated model "
+            f"has {all_candidate_count:,} candidates; the safety limit is "
+            f"{max_candidates:,}. Choose Balanced or Thorough to search a "
+            "spatial neighborhood around the feasible incumbent."
         )
     elif not selected_candidate_count:
         pairs = []
@@ -2538,7 +2728,7 @@ def improve_compactness(
         report["reason"] = "Cancelled before the compactness MILP."
     else:
         milp_build_started = time.monotonic()
-        pairs = candidate_pairs(selected_variables)
+        pairs = selected_pairs
         candidate_variables = sorted({v for _, v in pairs})
         for v in candidate_variables:
             group_strata.setdefault(
@@ -2557,30 +2747,88 @@ def improve_compactness(
         candidate_strata = sorted({s for s, _ in pairs})
         strata_column = {s: j for j, s in enumerate(candidate_strata)}
         n_s = len(candidate_strata)
+        candidate_strata_mask = np.zeros(n_strata, dtype=bool)
+        candidate_strata_mask[candidate_strata] = True
+        candidate_edge_mask = (
+            candidate_strata_mask[adjacency.pair_a]
+            & (candidate_strata_mask[adjacency.pair_b])
+        )
+        candidate_edge_count = int(np.count_nonzero(candidate_edge_mask))
+        if normalized_action_pair_weights is not None:
+            candidate_edge_count *= sum(
+                weight != 0
+                for row in normalized_action_pair_weights.values()
+                for weight in row.values()
+            )
+        elif adjacency_mode == "same_intervention":
+            candidate_edge_count *= len(intervention_order)
+        estimated_columns = n_lp + 3 * n_pairs + 2 * n_s + candidate_edge_count
+        estimated_rows = (
+            model.matrix.shape[0]
+            + 2 * len(candidate_variables)
+            + 3 * n_pairs
+            + 4 * n_s
+            + len(candidate_variables)
+            + 3 * candidate_edge_count
+            + 2
+        )
+        estimated_nonzeros = (
+            model.matrix.nnz
+            + 14 * n_pairs
+            + len(candidate_variables)
+            + 6 * n_s
+            + 7 * candidate_edge_count
+            + 2 * n_lp
+        )
+        report["estimated_milp"] = {
+            "columns_upper_bound": int(estimated_columns),
+            "rows_upper_bound": int(estimated_rows),
+            "nonzeros_upper_bound": int(estimated_nonzeros),
+            "estimated_python_construction_bytes": int(
+                estimated_nonzeros * 128 + estimated_columns * 32 + estimated_rows * 24
+            ),
+        }
         x_base, y_base = n_lp, n_lp + n_pairs
         big_y_base = y_base + n_pairs
         f_base = big_y_base + n_s
-        edge_rows: list[tuple[int, int, float]] = []
+        edge_rows: list[tuple[int, int, float, float]] = []
         if adjacency.pair_a.size:
-            if adjacency_mode == "same_intervention":
+            if normalized_action_pair_weights is not None or (
+                adjacency_mode == "same_intervention"
+            ):
                 pair_index: dict[str, np.ndarray] = {}
                 for k, (s, v) in enumerate(pairs):
                     iid = records[v]["intervention_id"]
                     if iid not in pair_index:
                         pair_index[iid] = np.full(adjacency.n_strata, -1, np.int64)
                     pair_index[iid][s] = y_base + k
-                lookups = list(pair_index.values())
+                weighted_lookups = []
+                if normalized_action_pair_weights is not None:
+                    for action_a, lookup_a in pair_index.items():
+                        for action_b, lookup_b in pair_index.items():
+                            weight = normalized_action_pair_weights[action_a][action_b]
+                            if weight:
+                                weighted_lookups.append((lookup_a, lookup_b, weight))
+                else:
+                    weighted_lookups = [
+                        (lookup, lookup, 1.0) for lookup in pair_index.values()
+                    ]
             else:
                 lookup = np.full(adjacency.n_strata, -1, np.int64)
                 for s, j in strata_column.items():
                     lookup[s] = big_y_base + j
-                lookups = [lookup]
-            for lookup in lookups:
-                ya = lookup[adjacency.pair_a]
-                yb = lookup[adjacency.pair_b]
+                weighted_lookups = [(lookup, lookup, 1.0)]
+            for lookup_a, lookup_b, weight in weighted_lookups:
+                ya = lookup_a[adjacency.pair_a]
+                yb = lookup_b[adjacency.pair_b]
                 for e in np.flatnonzero((ya >= 0) & (yb >= 0)):
                     edge_rows.append(
-                        (int(ya[e]), int(yb[e]), float(adjacency.shared_km[e]))
+                        (
+                            int(ya[e]),
+                            int(yb[e]),
+                            float(adjacency.shared_km[e]),
+                            float(weight),
+                        )
                     )
         z_base = f_base + n_s
         u_base = z_base + len(edge_rows)
@@ -2654,9 +2902,14 @@ def improve_compactness(
                     ]
             if entries:
                 add_row(entries, -np.inf, 1.0)
-        for e, (col_a, col_b, _) in enumerate(edge_rows):
+        for e, (col_a, col_b, _, _) in enumerate(edge_rows):
             add_row([(z_base + e, 1.0), (col_a, -1.0)], -np.inf, 0.0)
             add_row([(z_base + e, 1.0), (col_b, -1.0)], -np.inf, 0.0)
+            add_row(
+                [(z_base + e, 1.0), (col_a, -1.0), (col_b, -1.0)],
+                -1.0,
+                np.inf,
+            )
 
         def tolerance(value):
             return max(1e-9, 1e-9 * abs(value))
@@ -2729,9 +2982,9 @@ def improve_compactness(
         for v, (low, high) in enumerate(model.bounds):
             lower[v] = low
             upper[v] = np.inf if high is None else high
-        candidate_set = set(candidate_variables)
+        candidate_variable_set = set(candidate_variables)
         for v in range(x_count):
-            if v not in candidate_set:
+            if v not in candidate_variable_set:
                 upper[v] = 0.0
         for k, (s, _) in enumerate(pairs):
             upper[x_base + k] = stratum_areas[s]
@@ -2740,14 +2993,16 @@ def improve_compactness(
         integrality[y_base:z_base] = 1
 
         boundary_objective = np.zeros(n_total)
-        if adjacency_mode == "same_intervention":
+        if normalized_action_pair_weights is not None or (
+            adjacency_mode == "same_intervention"
+        ):
             for k, (s, _) in enumerate(pairs):
                 boundary_objective[y_base + k] = perimeter[s]
         else:
             for s, j in strata_column.items():
                 boundary_objective[big_y_base + j] = perimeter[s]
-        for e, (_, _, length) in enumerate(edge_rows):
-            boundary_objective[z_base + e] = -2.0 * length
+        for e, (_, _, length, weight) in enumerate(edge_rows):
+            boundary_objective[z_base + e] = -2.0 * length * weight
         # A remainder is charged as an isolated pixel's perimeter, as written.
         for k, (s, _) in enumerate(pairs):
             if a_min[s] > 0:
@@ -2769,7 +3024,7 @@ def improve_compactness(
             warm[f_base + j] = (
                 1.0 if used and stratum_total[s] >= full_area - 1e-9 else 0.0
             )
-        for e, (col_a, col_b, _) in enumerate(edge_rows):
+        for e, (col_a, col_b, _, _) in enumerate(edge_rows):
             warm[z_base + e] = min(warm[col_a], warm[col_b])
 
         primary_row = np.zeros(n_total)
@@ -2819,12 +3074,12 @@ def improve_compactness(
                 status, solution, gap = "time_limit", None, None
             else:
                 logger.info(
-                    "Compactness solve %s: %s using %,d candidates "
-                    "(%,d rows, %.0f s solver limit)",
+                    "Compactness solve %s: %s using %s candidates "
+                    "(%s rows, %.0f s solver limit)",
                     name,
                     report["candidate_set"],
-                    len(pairs),
-                    solve_matrix.shape[0],
+                    f"{len(pairs):,}",
+                    f"{solve_matrix.shape[0]:,}",
                     allocation if allocation is not None else math.inf,
                 )
                 status, solution, gap = _solve_milp(
@@ -2978,7 +3233,14 @@ def improve_compactness(
                 * float(primary[:x_count] @ fallback_totals)
                 / primary_scale
                 + applied_strength
-                * _model_boundary(chosen, records, adjacency, perimeter, adjacency_mode)
+                * _model_boundary(
+                    chosen,
+                    records,
+                    adjacency,
+                    perimeter,
+                    adjacency_mode,
+                    normalized_action_pair_weights,
+                )
                 / boundary_zero
                 + 1e-7 * fallback_full_count
             )
@@ -3129,13 +3391,33 @@ def improve_compactness(
                 primary_sign * (folded_value - primary_value) / primary_scale,
             )
             if folded_loss <= loss_cap + tolerance(loss_cap) and _model_boundary(
-                folded, records, adjacency, perimeter, adjacency_mode
+                folded,
+                records,
+                adjacency,
+                perimeter,
+                adjacency_mode,
+                normalized_action_pair_weights,
             ) <= _model_boundary(
-                chosen, records, adjacency, perimeter, adjacency_mode
+                chosen,
+                records,
+                adjacency,
+                perimeter,
+                adjacency_mode,
+                normalized_action_pair_weights,
             ) + tolerance(chosen_boundary):
                 chosen = folded
-            report["method"] = "milp"
-            report["reason"] = "Calibrated boundary-penalty optimization completed."
+            report["method"] = (
+                "adaptive_milp" if candidate_set == "incumbent_neighborhood" else "milp"
+            )
+            report["reason"] = (
+                "Calibrated boundary-penalty optimization completed."
+                if candidate_set == "all_variables"
+                else (
+                    "Calibrated spatial refinement completed within the searched "
+                    f"{candidate_details.get('candidate_radius', 0)}-ring neighborhood; "
+                    "the search did not cover all eligible pairs."
+                )
+            )
         else:
             if candidate_solutions:
                 report["reason"] = (
@@ -3153,7 +3435,12 @@ def improve_compactness(
         report["strength"] = 0.0
         report["strength_source"] = "greedy_fallback"
     report["model_boundary_km"]["selected"] = _model_boundary(
-        chosen, records, adjacency, perimeter, adjacency_mode
+        chosen,
+        records,
+        adjacency,
+        perimeter,
+        adjacency_mode,
+        normalized_action_pair_weights,
     )
     group_totals = np.zeros(x_count)
     for (_, v), area in chosen.items():
@@ -3210,6 +3497,9 @@ def improve_compactness(
             },
         ]
     report["elapsed_seconds"] = time.monotonic() - started
+    report["time_limit_overrun_seconds"] = (
+        0.0 if time_limit is None else max(0.0, report["elapsed_seconds"] - time_limit)
+    )
     timing_seconds["total"] = report["elapsed_seconds"]
     report["timings_seconds"] = timing_seconds
     demands: dict[tuple[int, str], float] = defaultdict(float)
@@ -4007,8 +4297,9 @@ def optimize_allocation(
     compactness_strength = setting_values.get("compactness_strength")
     if compactness_strength is not None:
         compactness_strength = float(compactness_strength)
-    adjacency_mode = setting_values.get("compactness_adjacency", "same_intervention")
-    compactness_mode = setting_values.get("compactness_mode", "auto")
+    adjacency_mode = "same_intervention"
+    compactness_action_weights = setting_values.get("compactness_action_weights")
+    compactness_mode = setting_values.get("compactness_mode", "balanced")
     time_limit = setting_values.get("max_run_seconds", 600)
     solver_threads = setting_values.get("threads", 0)
     worker_threads = setting_values.get("worker_threads", 1)
@@ -4167,13 +4458,16 @@ def optimize_allocation(
         worker_threads=int(setting_values.get("worker_threads", 1)),
     )
     phase_timings["planning_units"] = time.monotonic() - phase_started
-    logger.info(
-        "Planning units built in %.1f s: %,d units and %,d strata.",
-        phase_timings["planning_units"],
+    n_units = (
         int(np.max(planning_units.unit_ids) + 1)
         if np.any(planning_units.unit_ids >= 0)
-        else 0,
-        len(planning_units.strata),
+        else 0
+    )
+    logger.info(
+        "Planning units built in %.1f s: %s units and %s strata.",
+        phase_timings["planning_units"],
+        f"{n_units:,}",
+        f"{len(planning_units.strata):,}",
     )
     if progress_callback:
         progress_callback(20.0)
@@ -4206,12 +4500,12 @@ def optimize_allocation(
         matrix_storage_bytes + model.rhs.nbytes + model.cost.nbytes
     )
     logger.info(
-        "LP model built in %.1f s: %,d variables, %,d constraints, %,d "
+        "LP model built in %.1f s: %s variables, %s constraints, %s "
         "nonzero coefficients (%.1f MiB numeric storage).",
         phase_timings["lp_model"],
-        len(model.variable_records),
-        model.matrix.shape[0],
-        model.matrix.nnz,
+        f"{len(model.variable_records):,}",
+        f"{model.matrix.shape[0]:,}",
+        f"{model.matrix.nnz:,}",
         lp_numeric_storage_bytes / (1024 * 1024),
     )
     if progress_callback:
@@ -4269,7 +4563,7 @@ def optimize_allocation(
             "compactness_balance": compactness_balance,
             "compactness_max_loss_percent": compactness_max_loss,
             "compactness_strength": compactness_strength,
-            "compactness_adjacency": adjacency_mode,
+            "compactness_action_weights": compactness_action_weights,
             "objective_combination": model.combination,
             "objective_tolerance": model.tolerance,
             "value_layer_bins": planning_units.value_bins,
@@ -4337,6 +4631,7 @@ def optimize_allocation(
             threads=solver_threads,
             killed_callback=killed_callback,
             mode=compactness_mode,
+            action_pair_weights=compactness_action_weights,
         )
         phase_timings["compactness"] = time.monotonic() - phase_started
         stratum_demands = compact.stratum_demands
@@ -4344,6 +4639,12 @@ def optimize_allocation(
         report["compactness"] = compact.report
         if compact.report.get("exact_solve_skipped"):
             report["warnings"].append(compactness_skipped_warning(compact.report))
+        elif compact.report.get("candidate_scope") == "incumbent_neighborhood":
+            report["warnings"].append(
+                "Spatial refinement searched only the reported neighborhood around "
+                "the feasible incumbent; its solver gap does not certify a global "
+                "spatial optimum."
+            )
     if killed_callback and killed_callback():
         raise RuntimeError("Optimization cancelled before allocation writing.")
     if progress_callback:

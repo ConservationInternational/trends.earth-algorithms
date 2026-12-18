@@ -2,7 +2,6 @@ import json
 
 import numpy as np
 import pytest
-
 import te_algorithms.gdal.land_deg.ldn_optimization as optimization
 from te_algorithms.gdal.land_deg.ldn_optimization import (
     allocation_patch_metrics,
@@ -870,7 +869,85 @@ def test_compactness_prefers_block_at_equal_cost():
     assert patches["boundary_km"] == pytest.approx(8)
 
 
-def test_greedy_compactness_skips_exact_milp(monkeypatch):
+def test_action_pair_weights_measure_intervention_boundaries():
+    adjacency = compute_stratum_adjacency(
+        np.array([[0, 1]], dtype=np.int32), np.ones((1, 2), dtype=np.float64)
+    )
+    records = [{"intervention_id": "a"}, {"intervention_id": "b"}]
+    allocation = {(0, 0): 1.0, (1, 1): 1.0}
+    weights = {
+        "a": {"a": 1.0, "b": 0.0},
+        "b": {"a": 0.0, "b": 1.0},
+    }
+
+    neutral = optimization._model_boundary(
+        allocation,
+        records,
+        adjacency,
+        np.array([3.0, 3.0]),
+        "same_intervention",
+        weights,
+    )
+    weights["a"]["b"] = weights["b"]["a"] = 1.0
+    connected = optimization._model_boundary(
+        allocation,
+        records,
+        adjacency,
+        np.array([3.0, 3.0]),
+        "same_intervention",
+        weights,
+    )
+    weights["a"]["b"] = weights["b"]["a"] = -1.0
+    discouraged = optimization._model_boundary(
+        allocation,
+        records,
+        adjacency,
+        np.array([3.0, 3.0]),
+        "same_intervention",
+        weights,
+    )
+    assert neutral == pytest.approx(6.0)
+    assert connected == pytest.approx(4.0)
+    assert discouraged == pytest.approx(8.0)
+
+
+def test_action_pair_weights_are_used_by_the_compactness_milp():
+    arr = np.array([[3, 2], [3, 2]], dtype=np.int16)
+    areas = np.ones(arr.shape, dtype=np.float64)
+    interventions = [
+        {**_intervention(), "id": "a", "arr_classes": [3]},
+        {**_intervention(), "id": "b", "arr_classes": [2]},
+    ]
+    units = build_planning_units(arr, areas, target_cells=10**9)
+    goals = [
+        _goal(amount=2, id="a-target", intervention_ids=["a"]),
+        _goal(amount=2, id="b-target", intervention_ids=["b"]),
+    ]
+    model = build_model(units.strata, interventions, goals)
+    result = solve_model(model)
+    assert result.status == "optimal"
+    weights = {
+        "a": {"a": 1.0, "b": 0.75},
+        "b": {"a": 0.75, "b": 1.0},
+    }
+
+    compact = improve_compactness(
+        units,
+        areas,
+        model,
+        result,
+        interventions,
+        action_pair_weights=weights,
+    )
+
+    assert compact.report["milp_status"] == "optimal"
+    assert compact.report["adjacency"] == "action_pair_weights"
+    assert compact.report["action_pair_weights"] == weights
+    assert compact.report["model_boundary_km"]["selected"] == pytest.approx(9.0)
+    assert sum(compact.stratum_demands.values()) == pytest.approx(4.0)
+
+
+def test_fast_compactness_skips_spatial_milp(monkeypatch):
     arr = np.full((4, 4), 3, dtype=np.int16)
     units, areas, model, result, interventions = _solved(arr, [_goal(amount=4)])
 
@@ -879,30 +956,102 @@ def test_greedy_compactness_skips_exact_milp(monkeypatch):
 
     monkeypatch.setattr(optimization, "_solve_milp", fail_if_called)
     compact = improve_compactness(
-        units, areas, model, result, interventions, mode="greedy"
+        units, areas, model, result, interventions, mode="fast"
     )
 
-    assert compact.report["strategy"] == "greedy"
+    assert compact.report["strategy"] == "fast"
     assert compact.report["exact_solve_skipped"] is True
-    assert compact.report["reason"] == "Fast greedy compactness was selected."
+    assert compact.report["reason"] == (
+        "Fast mode selected the greedy or tie-rule allocation."
+    )
     assert sum(compact.stratum_demands.values()) == pytest.approx(4)
 
 
-def test_auto_compactness_uses_greedy_above_candidate_threshold(monkeypatch):
+def test_balanced_mode_uses_full_spatial_model_below_safety_limit():
+    arr = np.full((4, 4), 3, dtype=np.int16)
+    units, areas, model, result, interventions = _solved(arr, [_goal(amount=4)])
+    compact = improve_compactness(
+        units, areas, model, result, interventions, mode="balanced"
+    )
+    assert compact.report["strategy"] == "balanced"
+    assert compact.report["candidate_scope"] == "all_variables"
+    assert compact.report["exact_solve_skipped"] is False
+    assert compact.report["optimality_gap_scope"] == "all_eligible_pairs"
+    assert sum(compact.stratum_demands.values()) == pytest.approx(4)
+
+
+def test_balanced_mode_refines_a_bounded_neighborhood_over_limit():
+    arr = np.full((4, 4), 3, dtype=np.int16)
+    areas = np.ones(arr.shape, dtype=np.float64)
+    interventions = [_intervention()]
+    units = build_planning_units(arr, areas, target_cells=4)
+    model = build_model(units.strata, interventions, [_goal(amount=4)])
+    result = solve_model(model)
+    compact = improve_compactness(
+        units,
+        areas,
+        model,
+        result,
+        interventions,
+        mode="balanced",
+        max_candidates=2,
+    )
+    assert compact.report["candidate_scope"] == "incumbent_neighborhood"
+    assert compact.report["candidates"] <= 2
+    assert compact.report["optimality_gap_scope"] == "incumbent_neighborhood"
+    assert compact.report["candidate_domain_optimality_certified"] is False
+    assert compact.report["estimated_milp"]["columns_upper_bound"] > 0
+    assert compact.report["estimated_milp"]["rows_upper_bound"] > 0
+    assert compact.report["estimated_milp"]["nonzeros_upper_bound"] > 0
+    assert sum(compact.stratum_demands.values()) == pytest.approx(4)
+
+
+def test_adaptive_candidate_search_preserves_incumbent_and_expands_radius():
+    adjacency = optimization.StratumAdjacency(
+        n_strata=4,
+        pair_a=np.array([0, 1, 2], dtype=np.int32),
+        pair_b=np.array([1, 2, 3], dtype=np.int32),
+        shared_km=np.array([4.0, 3.0, 2.0]),
+        outer_km=np.zeros(4),
+    )
+    groups = [
+        {"source_stratum_ids": [0]},
+        {"source_stratum_ids": [1]},
+        {"source_stratum_ids": [2]},
+        {"source_stratum_ids": [3]},
+    ]
+    variables = [{"group_index": index} for index in range(4)]
+    incumbent = {(0, 0): 1.0}
+
+    balanced, balanced_report = optimization._adaptive_spatial_candidate_pairs(
+        incumbent, variables, groups, adjacency, 4, 10, 1
+    )
+    thorough, thorough_report = optimization._adaptive_spatial_candidate_pairs(
+        incumbent, variables, groups, adjacency, 4, 10, 2
+    )
+
+    assert (0, 0) in balanced
+    assert (1, 1) in balanced
+    assert (2, 2) not in balanced
+    assert (2, 2) in thorough
+    assert (3, 3) not in thorough
+    assert thorough_report["candidate_radius"] == 2
+    assert balanced_report["candidate_scope"] == "incumbent_neighborhood"
+
+
+def test_full_mode_reports_safety_limit_without_constructing_milp(monkeypatch):
     arr = np.full((4, 4), 3, dtype=np.int16)
     units, areas, model, result, interventions = _solved(arr, [_goal(amount=4)])
 
     def fail_if_called(*args, **kwargs):
-        raise AssertionError("The exact MILP should be skipped above the auto limit.")
+        raise AssertionError("Full mode must not exceed the explicit safety limit.")
 
-    monkeypatch.setattr(optimization, "DEFAULT_AUTO_COMPACTNESS_MAX_CANDIDATES", 1)
     monkeypatch.setattr(optimization, "_solve_milp", fail_if_called)
-    compact = improve_compactness(units, areas, model, result, interventions)
-
-    assert compact.report["strategy"] == "auto"
+    compact = improve_compactness(
+        units, areas, model, result, interventions, mode="full", max_candidates=0
+    )
     assert compact.report["exact_solve_skipped"] is True
-    assert "Automatic mode uses the greedy allocation" in compact.report["reason"]
-    assert sum(compact.stratum_demands.values()) == pytest.approx(4)
+    assert "Full mode requested all eligible pairs" in compact.report["reason"]
 
 
 def test_compactness_never_selects_untreated_units_or_splits_many():
@@ -1230,13 +1379,17 @@ def test_optimize_allocation_reports_compactness_and_patches(tmp_path):
         geotransform=(0, 1, 0, 0, 0, -1),
         projection="",
         output_path=str(tmp_path / "allocation.tif"),
-        settings={"planning_unit_target_cells": 10**9},
+        settings={
+            "planning_unit_target_cells": 10**9,
+            "compactness_action_weights": {"restore": {"restore": 1.0}},
+        },
     )
     assert path is not None
     assert report["compactness"]["mode"] == "balanced"
     assert report["settings"]["planning_unit_target_cells"] == 10**9
     assert report["settings"]["compactness_max_candidates"] == 100_000
-    assert report["settings"]["compactness_mode"] == "auto"
+    assert report["settings"]["compactness_mode"] == "balanced"
+    assert report["compactness"]["action_pair_weights"] == {"restore": {"restore": 1.0}}
     assert report["runtime_seconds"]["planning_units"] >= 0
     assert report["runtime_seconds"]["lp_model"] >= 0
     assert report["runtime_seconds"]["lp_solve"] >= 0
@@ -1269,10 +1422,10 @@ def test_optimize_allocation_warns_when_exact_compactness_is_skipped(tmp_path):
     )
     assert path is not None
     assert report["compactness"]["exact_solve_skipped"] is True
-    assert "too large" in report["compactness"]["reason"]
+    assert "exceeds the compactness candidate limit" in report["compactness"]["reason"]
     skipped = [w for w in report["warnings"] if "compactness solve skipped" in w]
     assert len(skipped) == 1
-    assert "limit is 0" in skipped[0]
+    assert "(4 > 0)" in skipped[0]
 
 
 def test_optimize_allocation_applies_per_intervention_cost_rasters(tmp_path):
